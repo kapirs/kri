@@ -23,6 +23,9 @@ CRI gRPC socket that a kubelet (or `critest` directly) connects to.
 - **Streaming is first-class.** Exec, Attach and PortForward speak the
   v5/v4 WebSocket protocols with byte-prefixed stream IDs, verified by
   upstream `critest`.
+- **No bespoke client.** The `k8s-cri` crate already ships generated CRI
+  clients; consumers talk to `kri` through those, so this crate contains
+  only the runtime/server side.
 
 ## Conformance
 

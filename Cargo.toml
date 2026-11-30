@@ -5,11 +5,6 @@ edition = "2024"
 license = "MIT"
 description = "A CRI runtime in Rust: OCI containers via crun, targeting 100% upstream critest conformance"
 
-[features]
-default = ["runtime"]
-runtime = ["dep:tokio", "dep:tonic", "dep:k8s-cri"]
-client = ["dep:tokio", "dep:tonic", "dep:k8s-cri"]
-
 [dependencies]
 # The image pull and disk cache is a git dependency, not a copy. Only the
 # cache/rootfs is consumed here: kri renders the OCI bundle and supervises
@@ -19,13 +14,13 @@ async-trait = "0.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 anyhow = "1"
-tokio = { version = "1", optional = true, features = ["fs", "io-util", "process", "rt", "rt-multi-thread", "signal", "sync", "time", "macros"] }
+tokio = { version = "1", features = ["fs", "io-util", "process", "rt", "rt-multi-thread", "signal", "sync", "time", "macros"] }
 tracing = "0.1"
 tracing-subscriber = "0.3"
 # The CRI gRPC server: k8s-cri's generated v1 service traits and message
 # types, served over a unix socket exactly like CRI-O/containerd.
-k8s-cri = { version = "0.11", optional = true }
-tonic = { version = "0.14", optional = true }
+k8s-cri = { version = "0.11" }
+tonic = { version = "0.14" }
 prost = "0.14"
 tokio-stream = "0.1"
 hyper-util = { version = "0.1", features = ["tokio", "service", "server-auto"] }

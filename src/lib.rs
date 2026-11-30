@@ -7,8 +7,6 @@
 //! commands; IPAM is deterministic. The CRI RuntimeService and ImageService
 //! are served over a unix socket using the generated k8s-cri v1 types.
 //!
-//! The optional client feature exposes a small Rust CRI client that can
-//! talk to any CRI runtime over a unix socket.
 
 #![recursion_limit = "256"]
 #![cfg_attr(
@@ -30,9 +28,6 @@ pub mod network;
 pub mod oci;
 pub mod portforward;
 pub mod stats;
-
-#[cfg(feature = "client")]
-pub mod client;
 
 pub use engine::{CrunCriEngine, DEFAULT_CRUN_BIN, reap_loop};
 pub use grpc::{CriGrpcService, serve, serve_socket};
