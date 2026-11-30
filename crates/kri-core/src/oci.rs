@@ -617,6 +617,23 @@ pub fn render_pause(
         "source": safe_absolute(&pause)?,
         "options": ["rbind", "rprivate", "ro"],
     }));
+    // The pause binary is the (dynamically linked) runtime itself, and
+    // its tmpfs root has no loader: the kernel resolves PT_INTERP
+    // (/lib64/ld-linux-*.so.2) and glibc multiarch (/lib/*-linux-gnu/*)
+    // INSIDE the container, so the host's /lib64 and /lib must be bound
+    // in or the exec dies before crun's sync socket connects.
+    mounts.push(json!({
+        "destination": "/lib64",
+        "type": "bind",
+        "source": "/lib64",
+        "options": ["bind", "private", "ro"],
+    }));
+    mounts.push(json!({
+        "destination": "/lib",
+        "type": "bind",
+        "source": "/lib",
+        "options": ["rbind", "rprivate", "ro"],
+    }));
     mounts.extend(base_mounts());
     let mut linux = Map::new();
     let ns = namespaces(&Container {
