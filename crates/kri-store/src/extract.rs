@@ -299,7 +299,8 @@ mod tests {
             .append_data(&mut file, "./etc/motd", &b"hi"[..])
             .unwrap();
         let bytes = tarball.into_inner().unwrap();
-        let dest = std::env::temp_dir().join(format!("kri-extract-{}", std::process::id()));
+        let dest =
+            std::env::temp_dir().join(format!("kri-extract-{}-{}", std::process::id(), line!()));
         let _ = std::fs::remove_dir_all(&dest);
         std::fs::create_dir_all(&dest).unwrap();
         extract_layer(&bytes[..], &dest).unwrap();
@@ -315,7 +316,8 @@ mod tests {
     fn parent_traversal_is_rejected() {
         let mut bytes = raw_entry("../escape");
         bytes.extend([0_u8; 1024]);
-        let dest = std::env::temp_dir().join(format!("kri-extract-{}", std::process::id()));
+        let dest =
+            std::env::temp_dir().join(format!("kri-extract-{}-{}", std::process::id(), line!()));
         std::fs::create_dir_all(&dest).unwrap();
         assert!(extract_layer(&bytes[..], &dest).is_err());
         let _ = std::fs::remove_dir_all(&dest);
