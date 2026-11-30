@@ -54,7 +54,8 @@ jobs:
           CARGO_NET_GIT_FETCH_WITH_CLI: "true"
         run: |
           set -euxo pipefail
-          timeout 300 cargo build --bin kri-server
+          timeout 300 cargo build --bin kri-server > /tmp/kri-build.log 2>&1 || { cat /tmp/kri-build.log; exit 1; }
+          cat /tmp/kri-build.log | tail -5
           sudo install -m 0755 target/debug/kri-server /usr/local/bin/kri-server
       - name: Start kri
         run: |
@@ -81,4 +82,13 @@ jobs:
             --ginkgo.skip 'runtime should support (returning metrics descriptors|listing pod sandbox metrics)|AppArmor'
       - name: Dump runtime log on failure
         if: failure()
-        run: cat /var/log/kri.log || true
+        run: |
+          cat /tmp/kri-build.log 2>/dev/null || true
+          cat /var/log/kri.log 2>/dev/null || true
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: kri-ci-logs
+          path: |
+            /tmp/kri-build.log
+            /var/log/kri.log
