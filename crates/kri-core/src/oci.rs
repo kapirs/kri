@@ -602,11 +602,14 @@ pub fn render_pause(
 ) -> Result<Bundle, String> {
     let pause = pause_binary.to_string_lossy().into_owned();
     let mut mounts = generated_mounts(bundle)?;
+    // The root tmpfs must stay executable: the pause binary itself is
+    // bound in at /pause and runs from it (noexec here fails the exec
+    // with EACCES and the sandbox dies before its first state read).
     mounts.push(json!({
         "destination": "/",
         "type": "tmpfs",
         "source": "tmpfs",
-        "options": ["nosuid", "nodev", "noexec", "mode=0755", "size=4096k"],
+        "options": ["nosuid", "nodev", "mode=0755", "size=4096k"],
     }));
     mounts.push(json!({
         "destination": "/pause",
@@ -729,5 +732,42 @@ pub fn stop_signal_of(container: &Container) -> i32 {
         default_stop_signal()
     } else {
         container.stop_signal
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+    use super::*;
+    use crate::spec::Sandbox;
+
+    /// The sandbox process's root tmpfs must not be `noexec`: the pause
+    /// binary is bound in at /pause and executed from it, and a noexec
+    /// root fails that exec with EACCES — the sandbox dies before its
+    /// first state read and every RunPodSandbox fails.
+    #[test]
+    fn pause_root_tmpfs_is_executable() {
+        let dir = std::env::temp_dir().join("kri-pause-spec-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sandbox = Sandbox {
+            hostname: "test".to_owned(),
+            ..Sandbox::default()
+        };
+        let bundle = render_pause(&sandbox, &dir, Path::new("/usr/local/bin/kri")).unwrap();
+        let spec: serde_json::Value = serde_json::from_str(&bundle.config_json).unwrap();
+        let root = spec["mounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["destination"] == "/")
+            .expect("pause bundle has a root mount");
+        let options = root["options"].as_array().unwrap();
+        assert!(
+            !options.iter().any(|o| o == "noexec"),
+            "pause root tmpfs must be executable: {options:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
