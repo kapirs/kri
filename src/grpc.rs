@@ -1577,15 +1577,52 @@ pub async fn serve_socket(service: CriGrpcService, listener: UnixListener) -> an
     Ok(())
 }
 
+/// Serve the CRI gRPC services over a TCP listener until the stream stops.
+///
+/// TCP is offered because the kubelet sets the HTTP/2 `:authority`
+/// pseudo-header to a percent-encoded unix path (`%2Frun%2F...`), which the
+/// h2 crate rejects as an invalid authority and resets with PROTOCOL_ERROR.
+/// Over TCP the authority is a valid `host:port`, so kubelet interoperates.
+pub async fn serve_tcp(
+    service: CriGrpcService,
+    listener: tokio::net::TcpListener,
+) -> anyhow::Result<()> {
+    let addr = listener.local_addr()?;
+    tracing::info!(%addr, "CRI gRPC server listening (tcp)");
+    tonic::transport::Server::builder()
+        .add_service(cri::runtime_service_server::RuntimeServiceServer::from_arc(
+            Arc::new(service.clone()),
+        ))
+        .add_service(cri::image_service_server::ImageServiceServer::from_arc(
+            Arc::new(service),
+        ))
+        .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+        .await?;
+    Ok(())
+}
+
 /// Convenience: prepare a socket path (create parents, remove a stale
 /// socket) and serve until the process is signalled.
 ///
-/// `endpoint` is a CRI URI (`unix:///path`) or a plain path.
+/// `endpoint` is a CRI URI (`unix:///path`, `http://host:port`, or a plain
+/// path treated as a unix socket).
 pub async fn serve(
     service: CriGrpcService,
     endpoint: &str,
     shutdown: impl Future<Output = ()>,
 ) -> anyhow::Result<()> {
+    let is_tcp = endpoint.starts_with("http://") || endpoint.starts_with("tcp://");
+    if is_tcp {
+        let addr = endpoint
+            .strip_prefix("http://")
+            .or_else(|| endpoint.strip_prefix("tcp://"))
+            .unwrap_or(endpoint);
+        let listener = tokio::net::TcpListener::bind(addr).await?;
+        return tokio::select! {
+            result = serve_tcp(service, listener) => result,
+            () = shutdown => Ok(()),
+        };
+    }
     let path = endpoint.strip_prefix("unix://").unwrap_or(endpoint);
     let path = Path::new(path);
     if let Some(parent) = path.parent() {
