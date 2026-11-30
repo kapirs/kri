@@ -1,0 +1,733 @@
+//! The OCI bundle renderer.
+//!
+//! `config.json` is the payload security boundary: UID/GID, capabilities,
+//! `noNewPrivileges`, seccomp, AppArmor, masked and read-only paths,
+//! SELinux labels, user-namespace mappings, devices and cgroup limits all
+//! live here, where crun applies them directly to the container process.
+//!
+//! Rendering is a pure function of a resolved [`Container`] and [`Sandbox`]
+//! and the directory the bundle will live in: it returns the bytes of
+//! every file, and writing them is the IO layer's job.
+
+use std::path::Path;
+
+use serde_json::{Map, Value, json};
+use std::fmt::Write as _;
+
+use crate::identity;
+use crate::spec::{
+    ApparmorPolicy, Container, IdMapping, Namespace, Propagation, Sandbox, SeccompPolicy,
+    default_stop_signal,
+};
+
+/// The OCI runtime spec version written into every `config.json`.
+///
+/// 1.0.2 is understood by every crun a distribution ships. A newer
+/// version string makes an older crun refuse the bundle before it reads
+/// any other field.
+const OCI_VERSION: &str = "1.0.2";
+
+/// Paths hidden from every unprivileged container.
+const DEFAULT_MASKED_PATHS: &[&str] = &[
+    "/proc/acpi",
+    "/proc/asound",
+    "/proc/kcore",
+    "/proc/keys",
+    "/proc/latency_stats",
+    "/proc/timer_list",
+    "/proc/timer_stats",
+    "/proc/sched_debug",
+    "/proc/scsi",
+    "/sys/firmware",
+    "/sys/devices/virtual/powercap",
+];
+
+/// Paths made read-only in every unprivileged container.
+const DEFAULT_READONLY_PATHS: &[&str] = &[
+    "/proc/bus",
+    "/proc/fs",
+    "/proc/irq",
+    "/proc/sys",
+    "/proc/sysrq-trigger",
+];
+
+/// Device nodes present in every unprivileged container, as
+/// (path, major, minor).
+const DEFAULT_DEVICES: &[(&str, i64, i64)] = &[
+    ("/dev/null", 1, 3),
+    ("/dev/zero", 1, 5),
+    ("/dev/full", 1, 7),
+    ("/dev/random", 1, 8),
+    ("/dev/urandom", 1, 9),
+    ("/dev/tty", 5, 0),
+    ("/dev/console", 5, 1),
+];
+
+/// One generated file that accompanies `config.json` in a bundle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BundleFile {
+    /// Path relative to the bundle directory.
+    pub name: String,
+    pub contents: Vec<u8>,
+    /// Permission bits.
+    pub mode: u32,
+}
+
+/// A complete OCI bundle, ready to be written to a directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Bundle {
+    pub config_json: String,
+    pub files: Vec<BundleFile>,
+}
+
+/// A bind mount. Must be absolute and free of `.`/`..` components: a
+/// hostile path must never escape its root.
+fn safe_absolute(path: &str) -> Result<&str, String> {
+    let p = Path::new(path);
+    if !p.is_absolute()
+        || p.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir | std::path::Component::CurDir
+            )
+        })
+    {
+        return Err(format!("path must be absolute and normalized: {path:?}"));
+    }
+    Ok(path)
+}
+
+fn bind_mount(
+    host: &str,
+    target: &str,
+    readonly: bool,
+    propagation: Propagation,
+) -> Result<Value, String> {
+    let mut options = vec![
+        "rbind".to_owned(),
+        match propagation {
+            Propagation::Private => "rprivate".to_owned(),
+            Propagation::HostToContainer => "rslave".to_owned(),
+            Propagation::Bidirectional => "rshared".to_owned(),
+        },
+    ];
+    options.push(if readonly {
+        "ro".to_owned()
+    } else {
+        "rw".to_owned()
+    });
+    Ok(json!({
+        "destination": safe_absolute(target)?,
+        "type": "bind",
+        "source": safe_absolute(host)?,
+        "options": options,
+    }))
+}
+
+fn generated_mounts(bundle: &Path) -> Result<Vec<Value>, String> {
+    let file = |name: &str| bundle.join(name).to_string_lossy().into_owned();
+    Ok(vec![
+        bind_mount(
+            &file("hostname"),
+            "/etc/hostname",
+            true,
+            Propagation::Private,
+        )?,
+        bind_mount(&file("hosts"), "/etc/hosts", true, Propagation::Private)?,
+        bind_mount(
+            &file("resolv.conf"),
+            "/etc/resolv.conf",
+            true,
+            Propagation::Private,
+        )?,
+    ])
+}
+
+/// The filesystems every container has, independent of its image.
+fn base_mounts() -> Vec<Value> {
+    vec![
+        json!({
+            "destination": "/dev",
+            "type": "tmpfs",
+            "source": "tmpfs",
+            "options": ["nosuid", "strictatime", "mode=755", "size=65536k"],
+        }),
+        json!({
+            "destination": "/dev/shm",
+            "type": "tmpfs",
+            "source": "shm",
+            "options": ["nosuid", "noexec", "nodev", "mode=1777", "size=65536k"],
+        }),
+        json!({
+            "destination": "/dev/mqueue",
+            "type": "mqueue",
+            "source": "mqueue",
+            "options": ["nosuid", "noexec", "nodev"],
+        }),
+        json!({
+            "destination": "/dev/pts",
+            "type": "devpts",
+            "source": "devpts",
+            "options": ["nosuid", "noexec", "newinstance", "ptmxmode=0666", "mode=0620", "gid=5"],
+        }),
+        json!({
+            "destination": "/proc",
+            "type": "proc",
+            "source": "proc",
+            "options": ["nosuid", "noexec", "nodev"],
+        }),
+        json!({
+            "destination": "/sys",
+            "type": "sysfs",
+            "source": "sysfs",
+            "options": ["nosuid", "noexec", "nodev", "ro"],
+        }),
+    ]
+}
+
+/// Syscalls denied by the default profile: the host-affecting groups
+/// (mount, module, swap, clock, CPU emulation, debug, raw I/O, reboot,
+/// obsolete) and hostname changes. crun applies the filter after the
+/// payload has exec'd.
+const DEFAULT_DENIED_SYSCALLS: &[&str] = &[
+    // @mount
+    "mount",
+    "umount",
+    "umount2",
+    "pivot_root",
+    // @module
+    "init_module",
+    "finit_module",
+    "delete_module",
+    // @swap
+    "swapon",
+    "swapoff",
+    // @clock
+    "clock_settime",
+    "clock_adjtime",
+    "settimeofday",
+    "adjtimex",
+    // @cpu-emulation
+    "modify_ldt",
+    "vm86",
+    "vm86old",
+    // @debug
+    "ptrace",
+    "process_vm_readv",
+    "process_vm_writev",
+    "perf_event_open",
+    "bpf",
+    "lookup_dcookie",
+    // @raw-io
+    "ioperm",
+    "iopl",
+    "_sysctl",
+    "pciconfig_read",
+    "pciconfig_write",
+    "pciconfig_iobase",
+    // @reboot
+    "reboot",
+    "kexec_load",
+    "kexec_file_load",
+    // @obsolete
+    "break",
+    "oldfstat",
+    "oldlstat",
+    "oldolduname",
+    "oldstat",
+    "olduname",
+    // hostname changes escape the container's UTS namespace policy
+    "sethostname",
+    "setdomainname",
+];
+
+/// A default-allow OCI seccomp profile denying the host-affecting
+/// syscall groups. `SCMP_ACT_ERRNO` without `errnoRet` is EPERM.
+fn default_seccomp_profile() -> Value {
+    json!({
+        "defaultAction": "SCMP_ACT_ALLOW",
+        "syscalls": [{
+            "names": DEFAULT_DENIED_SYSCALLS,
+            "action": "SCMP_ACT_ERRNO",
+        }],
+    })
+}
+
+/// Resolve the payload seccomp profile. Unconfined omits the field, so
+/// `/proc` reports `Seccomp: 0`; Localhost embeds the JSON verbatim;
+/// unset and RuntimeDefault install the default. A privileged container
+/// is never filtered.
+fn seccomp_profile(container: &Container, sandbox: &Sandbox) -> Result<Option<Value>, String> {
+    if container.privileged {
+        return Ok(None);
+    }
+    Ok(
+        match container.seccomp.as_ref().or(sandbox.seccomp.as_ref()) {
+            Some(SeccompPolicy::Unconfined) => None,
+            Some(SeccompPolicy::Localhost { profile }) => Some(
+                serde_json::from_str(profile)
+                    .map_err(|e| format!("seccomp profile is not valid JSON: {e}"))?,
+            ),
+            None | Some(SeccompPolicy::RuntimeDefault) => Some(default_seccomp_profile()),
+        },
+    )
+}
+
+fn selinux_label(container: &Container, sandbox: &Sandbox) -> Option<String> {
+    let opts = container
+        .selinux_options
+        .as_ref()
+        .or(sandbox.selinux_options.as_ref())?;
+    let label = [
+        ("user", opts.user.as_str()),
+        ("role", opts.role.as_str()),
+        ("type", opts.r#type.as_str()),
+        ("level", opts.level.as_str()),
+    ]
+    .into_iter()
+    .filter(|(_, value)| !value.is_empty())
+    .map(|(key, value)| format!("{key}:{value}"))
+    .collect::<Vec<_>>()
+    .join(":");
+    (!label.is_empty()).then_some(label)
+}
+
+fn id_mappings(mappings: &[IdMapping]) -> Vec<Value> {
+    mappings
+        .iter()
+        .map(|m| json!({"container_id": m.container_id, "host_id": m.host_id, "count": m.count}))
+        .collect()
+}
+
+/// OCI `linux.resources`: every CRI limit, each omitted when unset.
+#[must_use]
+pub fn resources(container: &Container) -> Value {
+    let mut out = Map::new();
+    if container.memory_limit_bytes > 0 {
+        out.insert(
+            "memory".to_owned(),
+            json!({"limit": container.memory_limit_bytes}),
+        );
+    }
+    if container.pids_limit > 0 {
+        out.insert("pids".to_owned(), json!({"limit": container.pids_limit}));
+    }
+    let mut cpu = Map::new();
+    if container.cpu_period > 0 {
+        cpu.insert("period".to_owned(), json!(container.cpu_period));
+    }
+    if container.cpu_quota > 0 {
+        cpu.insert("quota".to_owned(), json!(container.cpu_quota));
+    }
+    if container.cpu_shares > 0 {
+        cpu.insert("shares".to_owned(), json!(container.cpu_shares));
+    }
+    if !cpu.is_empty() {
+        out.insert("cpu".to_owned(), Value::Object(cpu));
+    }
+    let mut cpuset = Map::new();
+    if !container.cpuset_cpus.is_empty() {
+        cpuset.insert("cpus".to_owned(), json!(container.cpuset_cpus));
+    }
+    if !container.cpuset_mems.is_empty() {
+        cpuset.insert("mems".to_owned(), json!(container.cpuset_mems));
+    }
+    if !cpuset.is_empty() {
+        out.insert("cpuset".to_owned(), Value::Object(cpuset));
+    }
+    if !container.hugepage_limits.is_empty() {
+        let limits: Vec<Value> = container
+            .hugepage_limits
+            .iter()
+            .map(|(size, limit)| json!({"page_size": size, "limit": limit}))
+            .collect();
+        out.insert("hugepageLimits".to_owned(), json!(limits));
+    }
+    if !container.unified.is_empty() {
+        out.insert("unified".to_owned(), json!(container.unified));
+    }
+    Value::Object(out)
+}
+
+fn namespaces(container: &Container) -> Vec<Value> {
+    container
+        .namespaces
+        .iter()
+        .map(|(kind, ns)| match ns {
+            Namespace::New => json!({"type": kind}),
+            Namespace::Host => Value::Null,
+            Namespace::Join(path) => json!({"type": kind, "path": path}),
+        })
+        .filter(|v| !v.is_null())
+        .collect()
+}
+
+/// Render the bundle of one application container.
+///
+/// # Errors
+///
+/// Any path that is not absolute and normalized, a capability or user id
+/// that is out of range, or a Localhost seccomp profile that is not
+/// valid JSON.
+#[allow(clippy::too_many_lines)]
+pub fn render_container(
+    container: &Container,
+    sandbox: &Sandbox,
+    bundle: &Path,
+) -> Result<Bundle, String> {
+    if container.argv.is_empty() {
+        return Err(
+            "container has no command: the image declares no entrypoint or command".to_owned(),
+        );
+    }
+    let mut process = Map::new();
+    process.insert("args".to_owned(), json!(container.argv));
+    // An empty PATH makes crun resolve argv by exact name and fail even
+    // when the binary is in the image, so supply the standard default.
+    let mut env = container.env.clone();
+    env.entry("PATH".to_owned()).or_insert_with(|| {
+        "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_owned()
+    });
+    process.insert(
+        "env".to_owned(),
+        json!(
+            env.iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+        ),
+    );
+    if !container.working_dir.is_empty() {
+        process.insert("cwd".to_owned(), json!(container.working_dir));
+    }
+    let (uid, gid) = identity::uid_gid(container)?;
+    process.insert(
+        "user".to_owned(),
+        json!({
+            "uid": uid,
+            "gid": gid,
+            "additionalGids": identity::supplementary_groups(&container.supplemental_groups)?,
+        }),
+    );
+    let caps = identity::capability_set(container)?;
+    let ambient = identity::ambient_capabilities(container)?;
+    process.insert(
+        "capabilities".to_owned(),
+        json!({
+            "bounding": caps,
+            "effective": caps,
+            "permitted": caps,
+            "inheritable": [],
+            "ambient": ambient,
+        }),
+    );
+    process.insert(
+        "noNewPrivileges".to_owned(),
+        json!(!container.privileged && container.no_new_privileges.unwrap_or(true)),
+    );
+    if container.tty {
+        process.insert("terminal".to_owned(), json!(true));
+    }
+    if container.oom_score_adj != 0 {
+        process.insert("oomScoreAdj".to_owned(), json!(container.oom_score_adj));
+    }
+    if let Some(label) = selinux_label(container, sandbox) {
+        process.insert("selinuxLabel".to_owned(), json!(label));
+    }
+    let apparmor = match container.apparmor.as_ref() {
+        Some(ApparmorPolicy::Unconfined) => Some("unconfined".to_owned()),
+        Some(ApparmorPolicy::Localhost { profile }) => Some(profile.clone()),
+        Some(ApparmorPolicy::Default) | None => None,
+    };
+    if let Some(profile) = apparmor {
+        process.insert("apparmorProfile".to_owned(), json!(profile));
+    }
+    let rlimits: Vec<Value> = container
+        .rlimits
+        .iter()
+        .map(|r| json!({"type": r.r#type, "soft": r.soft, "hard": r.hard}))
+        .collect();
+    if !rlimits.is_empty() {
+        process.insert("rlimits".to_owned(), json!(rlimits));
+    }
+
+    let mut mounts = generated_mounts(bundle)?;
+    mounts.extend(base_mounts());
+    for m in &container.mounts {
+        mounts.push(bind_mount(
+            &m.host_path,
+            &m.container_path,
+            m.readonly,
+            m.propagation,
+        )?);
+    }
+    for m in &container.oci_mounts {
+        mounts.push(bind_mount(
+            &m.host_path,
+            &m.container_path,
+            m.readonly,
+            Propagation::Private,
+        )?);
+    }
+
+    let mut linux = Map::new();
+    let ns = namespaces(container);
+    if !ns.is_empty() {
+        linux.insert("namespaces".to_owned(), json!(ns));
+    }
+    if matches!(
+        container
+            .namespaces
+            .iter()
+            .find(|(kind, _)| kind == "user")
+            .map(|(_, ns)| ns),
+        Some(Namespace::New)
+    ) {
+        linux.insert(
+            "uidMappings".to_owned(),
+            json!(id_mappings(&container.uid_mappings)),
+        );
+        linux.insert(
+            "gidMappings".to_owned(),
+            json!(id_mappings(&container.gid_mappings)),
+        );
+    }
+    if let Some(profile) = seccomp_profile(container, sandbox)? {
+        linux.insert("seccomp".to_owned(), profile);
+    }
+    if !container.privileged {
+        let mut masked: Vec<String> = DEFAULT_MASKED_PATHS
+            .iter()
+            .map(|p| (*p).to_owned())
+            .collect();
+        masked.extend(container.masked_paths.iter().cloned());
+        let mut readonly: Vec<String> = DEFAULT_READONLY_PATHS
+            .iter()
+            .map(|p| (*p).to_owned())
+            .collect();
+        readonly.extend(container.readonly_paths.iter().cloned());
+        if container.read_only_rootfs {
+            readonly.push("/".to_owned());
+        }
+        for list in [&mut masked, &mut readonly] {
+            list.sort();
+            list.dedup();
+        }
+        linux.insert("maskedPaths".to_owned(), json!(masked));
+        linux.insert("readonlyPaths".to_owned(), json!(readonly));
+        let devices: Vec<Value> = DEFAULT_DEVICES
+            .iter()
+            .map(|(path, major, minor)| json!({"path": path, "type": "c", "major": major, "minor": minor}))
+            .collect();
+        linux.insert("devices".to_owned(), json!(devices));
+    }
+    let res = resources(container);
+    if res.as_object().is_some_and(|m| !m.is_empty()) {
+        linux.insert("resources".to_owned(), res);
+    }
+    if !container.cgroup_path.is_empty() {
+        linux.insert("cgroupsPath".to_owned(), json!(container.cgroup_path));
+    }
+    if !container.sysctls.is_empty() {
+        linux.insert("sysctl".to_owned(), json!(container.sysctls));
+    }
+
+    let mut spec = Map::new();
+    spec.insert("ociVersion".to_owned(), json!(OCI_VERSION));
+    spec.insert("process".to_owned(), Value::Object(process));
+    spec.insert(
+        "root".to_owned(),
+        json!({"path": "rootfs", "readonly": container.read_only_rootfs}),
+    );
+    spec.insert("hostname".to_owned(), json!(sandbox.hostname));
+    spec.insert("mounts".to_owned(), json!(mounts));
+    spec.insert("linux".to_owned(), Value::Object(linux));
+    let config_json = serde_json::to_string_pretty(&Value::Object(spec))
+        .map_err(|e| format!("cannot serialize OCI spec: {e}"))?;
+    Ok(Bundle {
+        config_json,
+        files: etc_files(sandbox)?,
+    })
+}
+
+/// The `/etc` files of a pod: its hostname, the hosts line for the pod
+/// address, and the pod's DNS configuration.
+pub fn etc_files(sandbox: &Sandbox) -> Result<Vec<BundleFile>, String> {
+    let mut hosts =
+        String::from("127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n");
+    if let Some(ip) = sandbox.ip {
+        use std::fmt::Write as _;
+        let _ = writeln!(hosts, "{ip}\t{}", sandbox.hostname);
+    }
+    let mut resolv = String::new();
+    for server in &sandbox.dns_servers {
+        let _ = writeln!(resolv, "nameserver {server}");
+    }
+    if !sandbox.dns_searches.is_empty() {
+        let _ = writeln!(resolv, "search {}", sandbox.dns_searches.join(" "));
+    }
+    if !sandbox.dns_options.is_empty() {
+        let _ = writeln!(resolv, "options {}", sandbox.dns_options.join(" "));
+    }
+    Ok(vec![
+        BundleFile {
+            name: "hostname".to_owned(),
+            contents: format!("{}\n", sandbox.hostname).into_bytes(),
+            mode: 0o644,
+        },
+        BundleFile {
+            name: "hosts".to_owned(),
+            contents: hosts.into_bytes(),
+            mode: 0o644,
+        },
+        BundleFile {
+            name: "resolv.conf".to_owned(),
+            contents: resolv.into_bytes(),
+            mode: 0o644,
+        },
+    ])
+}
+
+/// Render the bundle of the sandbox's own process, whose only job is to
+/// hold the pod's namespaces. The runtime's own binary is bound in at
+/// `/pause` and run as `/pause pause` — the `pause` subcommand blocks
+/// forever — on a private tmpfs root, with no capabilities.
+///
+/// # Errors
+///
+/// A `pause_binary` that is not absolute and normalized.
+pub fn render_pause(
+    sandbox: &Sandbox,
+    bundle: &Path,
+    pause_binary: &Path,
+) -> Result<Bundle, String> {
+    let pause = pause_binary.to_string_lossy().into_owned();
+    let mut mounts = generated_mounts(bundle)?;
+    mounts.push(json!({
+        "destination": "/",
+        "type": "tmpfs",
+        "source": "tmpfs",
+        "options": ["nosuid", "nodev", "noexec", "mode=0755", "size=4096k"],
+    }));
+    mounts.push(json!({
+        "destination": "/pause",
+        "type": "bind",
+        "source": safe_absolute(&pause)?,
+        "options": ["rbind", "rprivate", "ro"],
+    }));
+    mounts.extend(base_mounts());
+    let mut linux = Map::new();
+    let ns = namespaces(&Container {
+        namespaces: sandbox.namespaces.clone(),
+        ..Default::default()
+    });
+    if !ns.is_empty() {
+        linux.insert("namespaces".to_owned(), json!(ns));
+    }
+    let has_user_ns = sandbox
+        .namespaces
+        .iter()
+        .any(|(kind, ns)| kind == "user" && matches!(ns, Namespace::New));
+    if has_user_ns {
+        linux.insert(
+            "uidMappings".to_owned(),
+            json!(id_mappings(&sandbox.uid_mappings)),
+        );
+        linux.insert(
+            "gidMappings".to_owned(),
+            json!(id_mappings(&sandbox.gid_mappings)),
+        );
+    }
+    linux.insert("seccomp".to_owned(), default_seccomp_profile());
+    linux.insert("maskedPaths".to_owned(), json!(DEFAULT_MASKED_PATHS));
+    linux.insert("readonlyPaths".to_owned(), json!(DEFAULT_READONLY_PATHS));
+    if !sandbox.cgroup_path().is_empty() {
+        linux.insert("cgroupsPath".to_owned(), json!(sandbox.cgroup_path()));
+    }
+    let spec = json!({
+        "ociVersion": OCI_VERSION,
+        "process": {
+            "args": ["/pause", "pause"],
+            "env": ["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"],
+            "cwd": "/",
+            "user": {"uid": 0, "gid": 0},
+            "capabilities": {
+                "bounding": [], "effective": [], "permitted": [], "inheritable": [], "ambient": [],
+            },
+            "noNewPrivileges": true,
+            "rlimits": [{"type": "RLIMIT_NOFILE", "soft": 1024, "hard": 1024}],
+        },
+        "root": {"path": "rootfs", "readonly": true},
+        "hostname": sandbox.hostname,
+        "mounts": mounts,
+        "linux": Value::Object(linux),
+    });
+    let config_json = serde_json::to_string_pretty(&spec)
+        .map_err(|e| format!("cannot serialize OCI spec: {e}"))?;
+    Ok(Bundle {
+        config_json,
+        files: etc_files(sandbox)?,
+    })
+}
+
+impl Sandbox {
+    /// The cgroup path of the sandbox's own process.
+    #[must_use]
+    pub fn cgroup_path(&self) -> String {
+        if self.cgroup_parent.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "{}/{}",
+                self.cgroup_parent.trim_end_matches('/'),
+                self.pause_id
+            )
+        }
+    }
+}
+
+/// The OCI `linux.resources` of a container as JSON, the form
+/// `crun update` reads.
+#[must_use]
+pub fn resources_json(container: &Container) -> String {
+    serde_json::to_string(&resources(container)).unwrap_or_else(|_| "{}".to_owned())
+}
+
+/// The per-container cgroup path under a sandbox's parent.
+#[must_use]
+pub fn container_cgroup_path(parent: &str, container_id: &str) -> String {
+    format!("{}/{}", parent.trim_end_matches('/'), container_id)
+}
+
+/// Parse `/etc/resolv.conf` text into (servers, searches, options).
+/// Only the three directive kinds resolv.conf defines are read.
+#[must_use]
+pub fn parse_resolv_conf(text: &str) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let mut servers = Vec::new();
+    let mut searches = Vec::new();
+    let mut options = Vec::new();
+    for line in text.lines() {
+        let line = line.split('#').next().unwrap_or_default().trim();
+        let mut words = line.split_whitespace();
+        match words.next() {
+            Some("nameserver") => servers.extend(words.map(str::to_owned)),
+            Some("search" | "domain") => {
+                if searches.is_empty() {
+                    searches = words.map(str::to_owned).collect();
+                }
+            }
+            Some("options") => options.extend(words.map(str::to_owned)),
+            _ => {}
+        }
+    }
+    (servers, searches, options)
+}
+
+/// The stop signal of a container: SIGTERM unless it named another.
+#[must_use]
+pub fn stop_signal_of(container: &Container) -> i32 {
+    if container.stop_signal == 0 {
+        default_stop_signal()
+    } else {
+        container.stop_signal
+    }
+}

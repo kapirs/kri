@@ -1,0 +1,685 @@
+//! The OCI-runtime IO layer: crun is the only runtime.
+//!
+//! There is no service manager. `create` stages a bundle, `start` forks
+//! `crun run` as a child this process supervises — the container's
+//! stdout/stderr append to its log file, an optional pipe feeds its
+//! stdin — and the exit of that child is the container's exit. Execs
+//! are `crun exec` children whose stdio is the exec's streams. A
+//! container started by a previous process is adopted through
+//! `crun state`; its exit code is no longer observable once its
+//! supervising process is gone, so its disappearance is recorded as the
+//! SIGKILL code.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _, AsyncWriteExt as _, duplex};
+use tokio::process::{Child, Command};
+use tokio::sync::{Mutex, oneshot};
+
+use kri_core::io::{
+    ByteStream, ExecHandle, ExecProcess, IoError, OciState, OciStatus, RunHandle, StdinWriter,
+};
+
+fn context(e: &std::io::Error, what: &str) -> IoError {
+    IoError::Failed(format!("{what}: {e}"))
+}
+
+/// One supervised container: its bundle, the `crun run` child while
+/// this process owns it, and the init PID crun reported.
+struct Supervised {
+    bundle: PathBuf,
+    child: Option<Child>,
+    /// PID of the container's init process (not the crun process).
+    pid: u32,
+    exit_code: Option<i32>,
+    exited: Option<oneshot::Sender<i32>>,
+    stdin: Option<StdinWriter>,
+    /// Started here (child supervised) versus adopted (exit unwatchable).
+    owned: bool,
+}
+
+/// The crun-backed container registry and process wrapper.
+pub struct Oci {
+    root: PathBuf,
+    crun: String,
+    state: Mutex<BTreeMap<String, Supervised>>,
+}
+
+impl std::fmt::Debug for Oci {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Oci")
+            .field("root", &self.root)
+            .field("crun", &self.crun)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Oci {
+    #[must_use]
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self {
+            root: root.into(),
+            crun: std::env::var("KRI_CRUN_BIN").unwrap_or_else(|_| "crun".to_owned()),
+            state: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    /// The shared crun state directory: every container, owned or
+    /// adopted, is visible here across restarts.
+    fn crun_root(&self) -> PathBuf {
+        self.root.join("crun")
+    }
+
+    async fn crun(&self, args: &[&str]) -> Result<String, IoError> {
+        let out = Command::new(&self.crun)
+            .arg("--root")
+            .arg(self.crun_root())
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .await
+            .map_err(|e| context(&e, "run crun"))?;
+        if out.status.success() {
+            return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
+        }
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        if stderr.contains("no such")
+            || stderr.contains("not exist")
+            || stderr.contains("not found")
+        {
+            return Err(IoError::NotFound(stderr));
+        }
+        Err(IoError::Failed(format!(
+            "crun {}: {}",
+            args.first().copied().unwrap_or(""),
+            stderr
+        )))
+    }
+
+    /// The state of one container according to crun, which is the truth
+    /// across restarts.
+    async fn crun_state(&self, id: &str) -> Result<OciState, IoError> {
+        let out = self.crun(&["state", "--format", "json", id]).await?;
+        let value: serde_json::Value = serde_json::from_str(out.trim())
+            .map_err(|e| IoError::Failed(format!("crun state: {e}")))?;
+        let status = value
+            .get("status")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        let status = match status {
+            "created" => OciStatus::Created,
+            "running" | "paused" => OciStatus::Running,
+            _ => OciStatus::Stopped,
+        };
+        Ok(OciState {
+            id: id.to_owned(),
+            status,
+            pid: value
+                .get("pid")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+                .unwrap_or(0),
+            exit_code: None,
+        })
+    }
+
+    /// Create: validate the bundle and record the container as staged.
+    pub async fn create(&self, id: &str, bundle: &Path) -> Result<(), IoError> {
+        if !bundle.join("config.json").exists() {
+            return Err(IoError::InvalidArgument(format!(
+                "bundle {} has no config.json",
+                bundle.display()
+            )));
+        }
+        if let Err(e) = tokio::fs::metadata(bundle.join("rootfs")).await {
+            return Err(IoError::Failed(format!(
+                "bundle {} has no rootfs: {e}",
+                bundle.display()
+            )));
+        }
+        self.state.lock().await.insert(
+            id.to_owned(),
+            Supervised {
+                bundle: bundle.to_path_buf(),
+                child: None,
+                pid: 0,
+                exit_code: None,
+                exited: None,
+                stdin: None,
+                owned: false,
+            },
+        );
+        Ok(())
+    }
+
+    /// Start: fork `crun run` as a supervised child. The container's
+    /// stdout and stderr append to `log`; its stdin, when requested, is
+    /// the returned pipe.
+    #[allow(clippy::too_many_lines)]
+    pub async fn start(
+        &self,
+        id: &str,
+        log: Option<&Path>,
+        stdin: bool,
+        tty: bool,
+    ) -> Result<RunHandle, IoError> {
+        let bundle = {
+            let state = self.state.lock().await;
+            state
+                .get(id)
+                .map(|s| s.bundle.clone())
+                .ok_or_else(|| IoError::NotFound(format!("container {id} is not created")))?
+        };
+        let mut command = Command::new(&self.crun);
+        command
+            .arg("--root")
+            .arg(self.crun_root())
+            .arg("run")
+            .arg("--bundle")
+            .arg(&bundle);
+        if tty {
+            command.arg("--tty");
+        }
+        command.arg(id);
+        command.stdin(if stdin { Stdio::piped() } else { Stdio::null() });
+        if let Some(path) = log {
+            // One file, two fds: stdout and stderr append to the log.
+            let file = tokio::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .await
+                .map_err(|e| context(&e, "open container log"))?
+                .into_std()
+                .await;
+            let file2 = tokio::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .await
+                .map_err(|e| context(&e, "open container log"))?
+                .into_std()
+                .await;
+            command.stdout(Stdio::from(file));
+            command.stderr(Stdio::from(file2));
+        } else {
+            command.stdout(Stdio::null());
+            command.stderr(Stdio::null());
+        }
+        // The crun process and everything under it leave this process's
+        // group, so a stop can target the payload without hitting kri.
+        command.process_group(0);
+        command.kill_on_drop(true);
+        let mut child = command.spawn().map_err(|e| context(&e, "spawn crun run"))?;
+        let stdin_writer: Option<StdinWriter> =
+            child.stdin.take().map(|s| StdinWriter::new(Box::new(s)));
+        // The init PID appears once crun has forked the payload.
+        let mut pid = 0;
+        for _ in 0..30 {
+            match self.crun_state(id).await {
+                Ok(state) if state.status == OciStatus::Running && state.pid > 0 => {
+                    pid = state.pid;
+                    break;
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    let _ = child.start_kill();
+                    return Err(e);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        if pid == 0 {
+            let _ = child.start_kill();
+            return Err(IoError::Failed(format!(
+                "container {id} did not report a pid"
+            )));
+        }
+        {
+            let mut state = self.state.lock().await;
+            let Some(entry) = state.get_mut(id) else {
+                let _ = child.start_kill();
+                return Err(IoError::NotFound(format!("container {id} vanished")));
+            };
+            entry.child = Some(child);
+            entry.pid = pid;
+            entry.stdin.clone_from(&stdin_writer);
+            entry.owned = true;
+        }
+        Ok(RunHandle {
+            pid,
+            stdin: stdin_writer,
+        })
+    }
+
+    /// The effective state of a container: our knowledge plus crun's.
+    pub async fn state(&self, id: &str) -> Result<OciState, IoError> {
+        let entry = self
+            .state
+            .lock()
+            .await
+            .get(id)
+            .map(|s| (s.bundle.clone(), s.pid, s.exit_code, s.child.is_some()));
+        let Some((bundle, pid, exit_code, owned)) = entry else {
+            // Adopt anything crun still runs that we do not remember
+            // (this process restarted over it).
+            let state = self.crun_state(id).await?;
+            self.adopt(id, state.pid).await;
+            return Ok(state);
+        };
+        let _ = bundle;
+        if let Some(code) = exit_code {
+            return Ok(OciState {
+                id: id.to_owned(),
+                status: OciStatus::Stopped,
+                pid,
+                exit_code: Some(code),
+            });
+        }
+        if pid == 0 {
+            return Ok(OciState {
+                id: id.to_owned(),
+                status: OciStatus::Created,
+                pid: 0,
+                exit_code: None,
+            });
+        }
+        // An owned container's exit is its child's exit; an adopted one
+        // is running while its init pid exists.
+        if owned || proc_alive(pid) {
+            return Ok(OciState {
+                id: id.to_owned(),
+                status: OciStatus::Running,
+                pid,
+                exit_code: None,
+            });
+        }
+        // Adopted and gone: the code died with the old process.
+        Ok(OciState {
+            id: id.to_owned(),
+            status: OciStatus::Stopped,
+            pid: 0,
+            exit_code: Some(137),
+        })
+    }
+
+    /// Remember a container that runs but is not our child.
+    async fn adopt(&self, id: &str, pid: u32) {
+        let bundle = self.crun_root().join("bundles").join(id);
+        self.state.lock().await.insert(
+            id.to_owned(),
+            Supervised {
+                bundle,
+                child: None,
+                pid,
+                exit_code: None,
+                exited: None,
+                stdin: None,
+                owned: false,
+            },
+        );
+    }
+
+    /// Every container crun knows.
+    pub async fn list(&self) -> Result<Vec<OciState>, IoError> {
+        let out = self.crun(&["list", "--format", "json"]).await?;
+        let value: serde_json::Value = serde_json::from_str(out.trim())
+            .map_err(|e| IoError::Failed(format!("crun list: {e}")))?;
+        let mut out = Vec::new();
+        for item in value.as_array().unwrap_or(&Vec::new()) {
+            let Some(id) = item.get("id").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            let status = item
+                .get("status")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            let status = match status {
+                "created" => OciStatus::Created,
+                "running" | "paused" => OciStatus::Running,
+                _ => OciStatus::Stopped,
+            };
+            out.push(OciState {
+                id: id.to_owned(),
+                status,
+                pid: item
+                    .get("pid")
+                    .and_then(serde_json::Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .unwrap_or(0),
+                exit_code: None,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Deliver a signal. `all` reaches every process of the container.
+    pub async fn kill(&self, id: &str, signal: i32, all: bool) -> Result<(), IoError> {
+        let pid = {
+            let state = self.state.lock().await;
+            state.get(id).map_or(0, |s| s.pid)
+        };
+        // Nothing started yet: no process to signal.
+        if pid == 0 {
+            return Ok(());
+        }
+        let mut args: Vec<String> = Vec::new();
+        if all {
+            args.push("--all".to_owned());
+        }
+        args.push("kill".to_owned());
+        args.push(id.to_owned());
+        args.push(signal.to_string());
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        if let Err(e) = self.crun(&refs).await {
+            // Idempotent on a container that has already exited.
+            let already_stopped = matches!(&e, IoError::NotFound(_))
+                || matches!(&e, IoError::Failed(m) if m.contains("not running"));
+            if !already_stopped {
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    /// Remove the container from crun, killing it when asked.
+    pub async fn delete(&self, id: &str, force: bool) -> Result<(), IoError> {
+        {
+            let mut state = self.state.lock().await;
+            if let Some(entry) = state.get_mut(id) {
+                entry.stdin = None;
+            }
+        }
+        let mut args = vec!["delete"];
+        if force {
+            args.push("--force");
+        }
+        args.push(id);
+        match self.crun(&args).await {
+            Ok(_) | Err(IoError::NotFound(_)) => {}
+            Err(e) => return Err(e),
+        }
+        self.state.lock().await.remove(id);
+        Ok(())
+    }
+
+    /// The exit of a container, resolving when it has exited — including
+    /// when the exit is only observed later by the reaper.
+    pub async fn wait(&self, id: &str) -> Result<i32, IoError> {
+        let state = self.state.lock().await;
+        let Some(entry) = state.get(id) else {
+            return Err(IoError::NotFound(format!("container {id}")));
+        };
+        if let Some(code) = entry.exit_code {
+            return Ok(code);
+        }
+        let pid = entry.pid;
+        let owned = entry.owned && entry.child.is_some();
+        drop(state);
+        if !owned {
+            // An adopted container's exit code died with the old
+            // supervising process; poll until the init pid is gone.
+            while proc_alive(pid) {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            self.record_exit(id, 137).await;
+            return Ok(137);
+        }
+        let rx = {
+            let mut state = self.state.lock().await;
+            let entry = state
+                .get_mut(id)
+                .ok_or_else(|| IoError::NotFound(format!("container {id}")))?;
+            if let Some(code) = entry.exit_code {
+                return Ok(code);
+            }
+            let (tx, rx) = oneshot::channel();
+            entry.exited = Some(tx);
+            rx
+        };
+        match rx.await {
+            Ok(code) => Ok(code),
+            // The reaper never fires for a deleted container.
+            Err(_) => Err(IoError::NotFound(format!("container {id} was removed"))),
+        }
+    }
+
+    async fn record_exit(&self, id: &str, code: i32) {
+        let waiter = {
+            let mut state = self.state.lock().await;
+            let Some(entry) = state.get_mut(id) else {
+                return;
+            };
+            entry.exit_code = Some(code);
+            entry.child = None;
+            entry.stdin = None;
+            entry.exited.take()
+        };
+        if let Some(tx) = waiter {
+            let _ = tx.send(code);
+        }
+    }
+
+    /// Poll supervised children and record exits. Spawned once by the
+    /// IO layer's constructor; `oci_wait` resolves through it.
+    pub fn spawn_reaper(self: &Arc<Self>) {
+        let oci = Arc::clone(self);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                let mut exits: Vec<(String, i32)> = Vec::new();
+                {
+                    let mut state = oci.state.lock().await;
+                    for (id, entry) in state.iter_mut() {
+                        let Some(child) = entry.child.as_mut() else {
+                            continue;
+                        };
+                        if let Ok(Some(status)) = child.try_wait() {
+                            let code = status
+                                .code()
+                                .or_else(|| {
+                                    std::os::unix::process::ExitStatusExt::signal(&status)
+                                        .map(|s| 128 + s)
+                                })
+                                .unwrap_or(0);
+                            exits.push((id.clone(), code));
+                        }
+                    }
+                }
+                for (id, code) in exits {
+                    oci.record_exit(&id, code).await;
+                }
+            }
+        });
+    }
+
+    /// Start a process inside a running container.
+    #[allow(clippy::too_many_lines)]
+    pub async fn exec(&self, id: &str, process: &ExecProcess) -> Result<ExecHandle, IoError> {
+        let state = self.crun_state(id).await?;
+        if state.status != OciStatus::Running {
+            return Err(IoError::InvalidState(format!(
+                "container {id} is not running"
+            )));
+        }
+        let mut argv: Vec<String> = vec![
+            self.crun.clone(),
+            "--root".to_owned(),
+            self.crun_root().to_string_lossy().into_owned(),
+            "exec".to_owned(),
+        ];
+        if process.tty {
+            argv.push("--tty".to_owned());
+        }
+        if let Some((uid, gid)) = process.user {
+            argv.push("--user".to_owned());
+            argv.push(format!("{uid}:{gid}"));
+        }
+        if let Some(cwd) = process.cwd.as_deref().filter(|c| !c.is_empty()) {
+            argv.push("--cwd".to_owned());
+            argv.push(cwd.to_owned());
+        }
+        for env in &process.env {
+            argv.push("--env".to_owned());
+            argv.push(env.clone());
+        }
+        argv.push(id.to_owned());
+        argv.extend(process.argv.iter().cloned());
+        let mut command = Command::new(argv.first().cloned().unwrap_or_default());
+        command.args(argv.iter().skip(1));
+        command.stdin(if process.stdin {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        });
+        command.stdout(Stdio::piped());
+        command.stderr(if process.tty {
+            Stdio::null()
+        } else {
+            Stdio::piped()
+        });
+        command.process_group(0);
+        command.kill_on_drop(true);
+        let mut child = command
+            .spawn()
+            .map_err(|e| context(&e, "spawn crun exec"))?;
+        let pid = child.id().unwrap_or(0);
+        let stdin: Option<StdinWriter> = child.stdin.take().map(|s| StdinWriter::new(Box::new(s)));
+        let stdout: ByteStream = Box::pin(
+            child
+                .stdout
+                .take()
+                .ok_or_else(|| IoError::Failed("no stdout".to_owned()))?,
+        );
+        let stderr: ByteStream = if let Some(stderr) = child.stderr.take() {
+            Box::pin(stderr)
+        } else {
+            // A terminal merges stderr into stdout; give an empty stream.
+            let (_tx, rx) = duplex(1024);
+            Box::pin(rx)
+        };
+        let exit_pid = pid;
+        let (exit_tx, exit_rx) = oneshot::channel::<i32>();
+        tokio::spawn(async move {
+            let code = match child.wait().await {
+                Ok(status) => status
+                    .code()
+                    .or_else(|| {
+                        std::os::unix::process::ExitStatusExt::signal(&status).map(|s| 128 + s)
+                    })
+                    .unwrap_or(0),
+                Err(_) => 255,
+            };
+            let _ = exit_tx.send(code);
+        });
+        let exec_pid = exit_pid;
+        Ok(ExecHandle {
+            pid: exec_pid,
+            stdin,
+            stdout,
+            stderr,
+            signal: Arc::new(move |sig| {
+                // The exec process leads its own group, so a negative
+                // pid reaches its whole tree.
+                let rc = unsafe { libc::kill(-exec_pid.cast_signed(), sig) };
+                if rc == 0 {
+                    Ok(())
+                } else {
+                    Err(IoError::Failed(format!(
+                        "signal {sig} to exec {exec_pid}: {rc}"
+                    )))
+                }
+            }),
+            resize: Arc::new(|_cols, _rows| {
+                // Without a console socket a plain exec cannot be
+                // resized; the runtime reports the limitation.
+                Err(IoError::Failed(
+                    "exec resize is not supported without a tty".to_owned(),
+                ))
+            }),
+            exit: Box::pin(async move {
+                exit_rx
+                    .await
+                    .map_err(|_| IoError::Failed("exec exit gone".to_owned()))
+            }),
+        })
+    }
+
+    /// Apply OCI `linux.resources` JSON to a running container. crun
+    /// reads the resources from a file, so the JSON is staged in the
+    /// bundle directory.
+    pub async fn update(&self, id: &str, resources_json: &str) -> Result<(), IoError> {
+        let bundle = {
+            let state = self.state.lock().await;
+            state.get(id).map(|s| s.bundle.clone())
+        }
+        .ok_or_else(|| IoError::NotFound(format!("container {id}")))?;
+        let resources = bundle.join("resources.json");
+        tokio::fs::write(&resources, resources_json)
+            .await
+            .map_err(|e| context(&e, "stage resources"))?;
+        let path = resources.to_string_lossy().into_owned();
+        self.crun(&["update", "--resources", &path, id]).await?;
+        Ok(())
+    }
+}
+
+/// Is a host PID alive?
+fn proc_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    Path::new(&format!("/proc/{pid}")).exists()
+}
+
+/// An in-memory stream collecting a capped amount of a reader.
+pub async fn collect(stream: ByteStream, cap: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut take = stream.take(cap as u64 + 1);
+    let _ = take.read_to_end(&mut out).await;
+    out
+}
+
+/// A reader that follows a file from `offset` until `done` says stop.
+#[must_use]
+pub fn file_tail(
+    path: PathBuf,
+    offset: u64,
+    done: impl Fn() -> bool + Send + 'static,
+) -> ByteStream {
+    // A duplex pipe delivers EOF when the writing end is dropped.
+    let (mut writer, reader) = duplex(64 * 1024);
+    tokio::spawn(async move {
+        let Ok(mut file) = tokio::fs::File::open(&path).await else {
+            return;
+        };
+        if file.seek(std::io::SeekFrom::Start(offset)).await.is_err() {
+            return;
+        }
+        let mut buf = vec![0_u8; 16 * 1024];
+        loop {
+            match file.read(&mut buf).await {
+                Ok(0) => {
+                    if done() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                }
+                Ok(n) => {
+                    let Some(chunk) = buf.get(..n) else {
+                        break;
+                    };
+                    if writer.write_all(chunk).await.is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    Box::pin(reader)
+}

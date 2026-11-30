@@ -1,111 +1,103 @@
-//! The kri command-line tool.
-//!
-//! `kri server` runs the CRI gRPC runtime endpoint backed by crun
-//! containers supervised directly by this process.
+//! The `kri` command: run the CRI server (gRPC runtime endpoint plus
+//! streaming) against crun on Linux.
 
 use std::path::PathBuf;
 
-use anyhow::Context;
-use kri::{CriGrpcService, CrunCriEngine, NetworkConfig, serve};
-use tracing::info;
+use kri::server::CriServer;
+use kri_core::{Config, NetworkSettings};
 
-const USAGE: &str = "usage: kri <command> [options]\n\ncommands:\n  server   run the CRI gRPC runtime endpoint\n\nserver options:\n  [--socket unix://PATH] [--root DIR] [--config PATH]\n  [--bridge NAME] [--subnet CIDR] [--ip-fallback]";
+const USAGE: &str = "usage: kri server [options]\n\nserver options:\n  --socket unix://PATH|http://HOST:PORT  (default unix:///run/kri/kri.sock)\n  --root DIR            state root (default /var/lib/kri)\n  --streaming ADDR      exec/attach/port-forward host:port (default 127.0.0.1:10100)\n  --bridge NAME         pod network bridge (default kapi0)\n  --subnet CIDR         pod subnet (default 10.88.0.0/24)\n  --cgroup-parent PATH  default cgroup parent (default /kri)";
 
-/// Parsed server arguments.
-struct ServerArgs {
+struct Args {
     socket: String,
     root: PathBuf,
-    ip_fallback: bool,
+    streaming: String,
     bridge: Option<String>,
     subnet: Option<String>,
-    config: PathBuf,
+    cgroup_parent: Option<String>,
 }
 
-/// Parse the `server` subcommand's --key value / --key=value arguments.
-fn parse_server_args(args: impl Iterator<Item = String>) -> anyhow::Result<ServerArgs> {
+fn parse_args(mut raw: impl Iterator<Item = String>) -> anyhow::Result<Args> {
     let mut socket = "unix:///run/kri/kri.sock".to_owned();
     let mut root = PathBuf::from("/var/lib/kri");
-    let mut ip_fallback = false;
+    let mut streaming = "127.0.0.1:10100".to_owned();
     let mut bridge = None;
     let mut subnet = None;
-    let mut config = PathBuf::from(kri::DEFAULT_CONFIG_PATH);
-    let mut args = args;
-    while let Some(arg) = args.next() {
+    let mut cgroup_parent = None;
+    while let Some(arg) = raw.next() {
         if arg == "--help" || arg == "-h" {
             println!("{USAGE}");
             std::process::exit(0);
         }
-        if arg == "--ip-fallback" {
-            ip_fallback = true;
-            continue;
-        }
-        let (key, inline) = arg
-            .split_once('=')
-            .map_or((arg.as_str(), None), |(k, v)| (k, Some(v.to_owned())));
-        let value = if let Some(v) = inline {
-            v
-        } else {
-            args.next()
-                .with_context(|| format!("missing value for {key}"))?
-        };
+        let (key, value) = arg.split_once('=').map_or_else(
+            || {
+                let v = raw
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("missing value for {arg}"))?;
+                Ok::<_, anyhow::Error>((arg.as_str(), v))
+            },
+            |(k, v)| Ok((k, v.to_owned())),
+        )?;
         match key {
             "--socket" => socket = value,
             "--root" => root = PathBuf::from(value),
-            "--config" => config = PathBuf::from(value),
+            "--streaming" => streaming = value,
             "--bridge" => bridge = Some(value),
             "--subnet" => subnet = Some(value),
+            "--cgroup-parent" => cgroup_parent = Some(value),
             other => anyhow::bail!("unknown option {other}"),
         }
     }
-    Ok(ServerArgs {
+    Ok(Args {
         socket,
         root,
-        ip_fallback,
+        streaming,
         bridge,
         subnet,
-        config,
+        cgroup_parent,
     })
 }
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt::init();
-    let mut argv = std::env::args().skip(1);
-    let Some(command) = argv.next() else {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+    let mut raw = std::env::args().skip(1);
+    let Some(command) = raw.next() else {
         eprintln!("{USAGE}");
         std::process::exit(2);
     };
-    match command.as_str() {
-        "server" => run_server(parse_server_args(argv)?).await,
-        "--help" | "-h" | "help" => {
-            println!("{USAGE}");
-            Ok(())
-        }
-        other => {
-            eprintln!("unknown command {other}\n\n{USAGE}");
-            std::process::exit(2);
+    if command == "pause" {
+        // The sandbox process: hold the pod's namespaces forever. Only
+        // SIGKILL ends it, which is exactly the sandbox lifecycle.
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
         }
     }
-}
-
-async fn run_server(args: ServerArgs) -> anyhow::Result<()> {
-    let ServerArgs {
-        socket,
-        root,
-        ip_fallback,
-        bridge,
-        subnet,
-        config,
-    } = args;
-    tokio::fs::create_dir_all(&root).await?;
-    let root = std::fs::canonicalize(&root)?;
-    let network = NetworkConfig::load(&config).with_overrides(bridge.as_deref(), subnet.as_deref());
-    let engine = CrunCriEngine::new("crun://local", &root)
-        .with_network(network)
-        .with_network_enabled(ip_fallback);
-    let service = CriGrpcService::new(engine.clone());
-    info!(%socket, ?root, "starting CRI gRPC server");
-
+    if command != "server" {
+        eprintln!("unknown command {command}\n\n{USAGE}");
+        std::process::exit(2);
+    }
+    let parsed = parse_args(raw)?;
+    let mut network = NetworkSettings::default();
+    if let Some(bridge) = parsed.bridge {
+        network.bridge = bridge;
+    }
+    if let Some(subnet) = parsed.subnet {
+        network.subnet = subnet;
+    }
+    let cfg = Config {
+        root: parsed.root,
+        network,
+        cgroup_parent: parsed.cgroup_parent.unwrap_or_else(|| "/kri".to_owned()),
+        streaming_addr: Some(parsed.streaming),
+        ..Config::default()
+    };
+    let server = CriServer::new(cfg).await?;
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     let shutdown = async move {
@@ -113,10 +105,7 @@ async fn run_server(args: ServerArgs) -> anyhow::Result<()> {
             _ = sigterm.recv() => {},
             _ = sigint.recv() => {},
         }
-        info!("shutdown signal received");
+        tracing::info!("shutdown signal received");
     };
-    let reaper = tokio::spawn(kri::reap_loop(engine));
-    let result = serve(service, &socket, shutdown).await;
-    reaper.abort();
-    result
+    server.run(&parsed.socket, shutdown).await
 }

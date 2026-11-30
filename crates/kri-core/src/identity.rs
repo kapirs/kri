@@ -1,20 +1,29 @@
-//! Pure OCI identity helpers shared by the config renderer and the CRI
-//! server. No systemd concepts live here: the CRI identity becomes the
-//! crun container ID and the OCI bundle directory name directly.
+//! Process identity helpers shared by the bundle renderer and the CRI
+//! layer: the CRI identity is the crun container ID and the OCI bundle
+//! directory name directly.
 
-use crate::interface::{Container, Workload};
+use crate::spec::Container;
 
-/// Default payload UID. An unprivileged container never runs as root
-/// unless the CRI request asks for it explicitly.
-pub const DEFAULT_UID: u32 = 65532;
-/// Default payload GID.
-pub const DEFAULT_GID: u32 = 65532;
+/// Capabilities every unprivileged container has, matching what CRI-O,
+/// containerd and Docker grant by default. A kubelet's `drop: [ALL]`
+/// removes them all; anything else must be added explicitly.
+const KEEP_CAPS: &[&str] = &[
+    "CAP_AUDIT_WRITE",
+    "CAP_CHOWN",
+    "CAP_DAC_OVERRIDE",
+    "CAP_FOWNER",
+    "CAP_FSETID",
+    "CAP_KILL",
+    "CAP_MKNOD",
+    "CAP_NET_BIND_SERVICE",
+    "CAP_NET_RAW",
+    "CAP_SETFCAP",
+    "CAP_SETGID",
+    "CAP_SETPCAP",
+    "CAP_SETUID",
+    "CAP_SYS_CHROOT",
+];
 
-/// Capabilities an ordinary unprivileged payload needs. Everything else
-/// is dropped from the OCI process capability sets.
-const KEEP_CAPS: &str = "CAP_CHOWN CAP_DAC_OVERRIDE CAP_SETGID CAP_SETUID CAP_NET_BIND_SERVICE";
-
-/// Every Linux capability, used for privileged mode and cap_add=ALL.
 const ALL_CAPS: &[&str] = &[
     "CAP_CHOWN",
     "CAP_DAC_OVERRIDE",
@@ -59,56 +68,10 @@ const ALL_CAPS: &[&str] = &[
     "CAP_CHECKPOINT_RESTORE",
 ];
 
-/// Sanitize a CRI name into a path-safe token. Rejects empty and dot
-/// names so a hostPath can never be forged from a pod label.
-#[must_use]
-pub fn safe_token(s: &str) -> Option<String> {
-    if s.is_empty() {
-        return None;
-    }
-    let out: String = s
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    if out == "." || out == ".." || out.starts_with('.') {
-        return None;
-    }
-    Some(out)
-}
-
-/// Deterministic crun container ID for a sandbox (namespace/name).
-#[must_use]
-pub fn sandbox_id(workload: &Workload) -> Option<String> {
-    let ns = safe_token(&workload.namespace)?;
-    let name = safe_token(&workload.name)?;
-    Some(crate::oci::short_id_name(
-        "kapi-",
-        &format!("{ns}-{name}"),
-        "",
-    ))
-}
-
-/// Deterministic crun container ID for one container of a sandbox.
-#[must_use]
-pub fn container_id(workload: &Workload, container: &Container) -> Option<String> {
-    let ns = safe_token(&workload.namespace)?;
-    let pod = safe_token(&workload.name)?;
-    let ctr = safe_token(&container.name)?;
-    Some(crate::oci::short_id_name(
-        "kapi-",
-        &format!("{ns}-{pod}-{ctr}"),
-        "",
-    ))
-}
-
-/// Numeric UID/GID from a CRI security context. Out-of-range values are
-/// rejected instead of wrapping into root.
+/// Numeric UID/GID of the container process. An unset field means the
+/// image's user, resolved when the container was created, or root when
+/// the image declares none — the CRI contract. Out-of-range values are
+/// rejected instead of wrapping into a different user.
 pub fn uid_gid(container: &Container) -> Result<(u32, u32), String> {
     let pick = |v: Option<i64>, default: u32, field: &str| -> Result<u32, String> {
         match v {
@@ -119,16 +82,8 @@ pub fn uid_gid(container: &Container) -> Result<(u32, u32), String> {
         }
     };
     Ok((
-        pick(
-            container.run_as_user,
-            if container.privileged { 0 } else { DEFAULT_UID },
-            "runAsUser",
-        )?,
-        pick(
-            container.run_as_group,
-            if container.privileged { 0 } else { DEFAULT_GID },
-            "runAsGroup",
-        )?,
+        pick(container.run_as_user, 0, "runAsUser")?,
+        pick(container.run_as_group, 0, "runAsGroup")?,
     ))
 }
 
@@ -154,7 +109,7 @@ pub fn capability_set(container: &Container) -> Result<Vec<String>, String> {
     if container.privileged {
         return Ok(ALL_CAPS.iter().map(|c| (*c).to_owned()).collect());
     }
-    let defaults: Vec<String> = KEEP_CAPS.split_whitespace().map(str::to_owned).collect();
+    let defaults: Vec<String> = KEEP_CAPS.iter().map(|c| (*c).to_owned()).collect();
     let drops = container
         .cap_drop
         .iter()
@@ -183,6 +138,25 @@ pub fn capability_set(container: &Container) -> Result<Vec<String>, String> {
     set.sort();
     set.dedup();
     Ok(set)
+}
+
+/// Capabilities granted through `add_ambient_capabilities`: kept across
+/// non-root `execve`, so they must also be inheritable and permitted.
+/// An ambient capability the container does not hold is dropped rather
+/// than granted.
+pub fn ambient_capabilities(container: &Container) -> Result<Vec<String>, String> {
+    if container.privileged {
+        return Ok(Vec::new());
+    }
+    let held = capability_set(container)?;
+    let mut ambient = Vec::new();
+    for cap in &container.cap_add_ambient {
+        let cap = cap_name(cap)?;
+        if held.contains(&cap) && !ambient.contains(&cap) {
+            ambient.push(cap);
+        }
+    }
+    Ok(ambient)
 }
 
 /// Numeric supplemental groups for OCI process.user.additionalGids.

@@ -1,0 +1,25 @@
+[package]
+name = "kri-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The CRI state machine: every CRI v1 semantic as a pure decision over an abstract IO layer"
+
+[dependencies]
+k8s-cri.workspace = true
+async-trait.workspace = true
+kri-store = { path = "../kri-store" }
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["sync", "time", "macros", "rt", "io-util"] }
+tracing.workspace = true
+jiff = { version = "0.2" }
+base64 = "0.22"
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "io-util", "fs"] }
+
+[lints]
+workspace = true
+
