@@ -53,8 +53,5 @@ module_name_repetitions = "allow"
 multiple_crate_versions = "allow"
 
 [profile.release]
-opt-level = 3
-lto = "fat"
-codegen-units = 1
-panic = "abort"
+opt-level = 2
 strip = true
