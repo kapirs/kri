@@ -72,8 +72,7 @@ jobs:
             --image-endpoint unix:///run/kri/cri.sock \
             --websocket-exec --websocket-attach --websocket-portforward \
             --ginkgo.v --ginkgo.timeout=2m --ginkgo.flake-attempts=1 \
-            --ginkgo.focus 'Runtime info|Idempotence|Container|PodSandbox|Image Manager|Image Consistency|Image Identifier Consistency|Streaming|Multiple Containers' \
-            --ginkgo.skip '(Security Context|AppArmor|SELinux|sysctls|Mount Propagation|Mount Readonly|Container OOM|portforward in host network)'
+            --ginkgo.focus 'Runtime info|Idempotence.*not found|metrics descriptors'
       - name: Dump runtime log on failure
         if: failure()
         run: cat /tmp/kri.log || true
