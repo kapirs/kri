@@ -22,6 +22,12 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test --all-targets
+      - name: Build kri-server binary
+        run: cargo build --release --bin kri-server
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kri-server-linux-amd64
+          path: target/release/kri-server
 
   critest:
     name: Upstream critest (no Kubernetes cluster)
