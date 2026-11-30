@@ -51,9 +51,7 @@ jobs:
           sudo iptables -t nat -A POSTROUTING -s 127.0.0.0/8 -j MASQUERADE || true
       - name: Build kri
         run: |
-          set -euxo pipefail
-          timeout 300 cargo build --bin kri-server > /tmp/kri-build.log 2>&1 || { cat /tmp/kri-build.log; exit 1; }
-          cat /tmp/kri-build.log | tail -5
+          cargo build --bin kri-server
           sudo install -m 0755 target/debug/kri-server /usr/local/bin/kri-server
       - name: Start kri
         run: |
@@ -80,14 +78,4 @@ jobs:
             --ginkgo.skip 'runtime should support (returning metrics descriptors|listing pod sandbox metrics)|AppArmor'
       - name: Dump runtime log on failure
         if: failure()
-        run: |
-          cat /tmp/kri-build.log 2>/dev/null || true
-          cat /var/log/kri.log 2>/dev/null || true
-      - uses: actions/upload-artifact@v4
-        if: failure()
-        continue-on-error: true
-        with:
-          name: kri-ci-logs
-          path: |
-            /tmp/kri-build.log
-            /var/log/kri.log
+        run: cat /var/log/kri.log || true
