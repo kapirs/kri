@@ -32,6 +32,10 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: Build kri
+        run: |
+          cargo build --bin kri-server
+          sudo install -m 0755 target/debug/kri-server /usr/local/bin/kri-server
       - name: Install crun, protoc and critest
         run: |
           set -euxo pipefail
@@ -49,10 +53,6 @@ jobs:
           sudo sysctl -w net.ipv4.conf.all.route_localnet=1
           sudo sysctl -w net.bridge.bridge-nf-call-iptables=1
           sudo iptables -t nat -A POSTROUTING -s 127.0.0.0/8 -j MASQUERADE || true
-      - name: Build kri
-        run: |
-          cargo build --bin kri-server
-          sudo install -m 0755 target/debug/kri-server /usr/local/bin/kri-server
       - name: Start kri
         run: |
           set -euxo pipefail
