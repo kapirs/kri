@@ -21,10 +21,17 @@ use tracing::warn;
 
 use crate::interface::{CriAuth, CriEngine, CriError, Step, Verb, Workload};
 use crate::network::{self, Ipam, NetworkConfig};
+use crate::state::{ContainerMachine, ContainerPhase};
 use crate::{ContainerStateSnapshot, identity};
 
 /// Default crun binary. Tests inject a fake script.
 pub const DEFAULT_CRUN_BIN: &str = "crun";
+
+fn now_nanos() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_nanos()).unwrap_or(0))
+}
 
 /// One container's live state, guarded by the engine's async mutex.
 #[derive(Debug)]
@@ -33,9 +40,8 @@ struct ContainerState {
     log: PathBuf,
     /// The spawned crun child, kept alive until reaped.
     child: Option<Child>,
-    pid: Option<u32>,
-    started: bool,
-    exit_code: Option<i32>,
+    /// Pure CRI lifecycle state; the child handle above is process state.
+    machine: ContainerMachine,
 }
 
 /// One sandbox's state.
@@ -350,21 +356,22 @@ impl CrunCriEngine {
         let Some(record) = containers.get(id) else {
             return (ContainerStateSnapshot::Exited, 0, None);
         };
-        if !record.started {
-            return (ContainerStateSnapshot::Created, 0, None);
-        }
-        if let Some(code) = record.exit_code {
-            return (
+        let status = record.machine.status();
+        match status.state {
+            ContainerStateSnapshot::Created => (ContainerStateSnapshot::Created, 0, None),
+            ContainerStateSnapshot::Running => {
+                // A running container without a real PID is reported exited
+                // with code 1: exec callers treat a zero PID as not running.
+                match status.pid {
+                    Some(pid) if pid > 0 => (ContainerStateSnapshot::Running, pid, None),
+                    _ => (ContainerStateSnapshot::Exited, 0, Some(1)),
+                }
+            }
+            ContainerStateSnapshot::Exited => (
                 ContainerStateSnapshot::Exited,
-                record.pid.unwrap_or(0),
-                Some(code),
-            );
-        }
-        let pid = record.pid.unwrap_or(0);
-        if pid > 0 {
-            (ContainerStateSnapshot::Running, pid, None)
-        } else {
-            (ContainerStateSnapshot::Exited, 0, Some(1))
+                status.pid.unwrap_or(0),
+                status.exit_code,
+            ),
         }
     }
 
@@ -407,11 +414,12 @@ impl CrunCriEngine {
         let Some(record) = containers.get_mut(id) else {
             return;
         };
-        if !record.started || record.exit_code.is_some() {
+        if !matches!(record.machine.phase(), ContainerPhase::Running { .. }) {
             return;
         }
+        let pid = record.machine.pid();
         if let Some(mut child) = record.child.take() {
-            if let Some(pid) = record.pid
+            if let Some(pid) = pid
                 && pid > 0
             {
                 let _ = Command::new("kill")
@@ -433,17 +441,16 @@ impl CrunCriEngine {
             } else {
                 wait.await
             };
-            record.exit_code = Some(
-                status
-                    .and_then(|s| s.code().or_else(|| s.signal().map(|sig| 128 + sig)))
-                    .unwrap_or(0),
-            );
-        } else if let Some(pid) = record.pid {
+            let code = status
+                .and_then(|s| s.code().or_else(|| s.signal().map(|sig| 128 + sig)))
+                .unwrap_or(0);
+            let _ = record.machine.stop(code, now_nanos());
+        } else if let Some(pid) = pid {
             let _ = Command::new("kill")
                 .args(["-TERM", &pid.to_string()])
                 .status()
                 .await;
-            record.exit_code = Some(0);
+            let _ = record.machine.stop(0, now_nanos());
         }
     }
 
@@ -607,14 +614,14 @@ impl CriEngine for CrunCriEngine {
                         .await
                         .map_err(|e| Self::make_err(step.verb, e))?;
                 }
+                let mut machine = ContainerMachine::new();
+                let _ = machine.create();
                 self.containers.lock().await.insert(
                     id.clone(),
                     ContainerState {
                         log: log.clone(),
                         child: None,
-                        pid: None,
-                        started: false,
-                        exit_code: None,
+                        machine,
                     },
                 );
             }
@@ -665,8 +672,7 @@ impl CriEngine for CrunCriEngine {
                         .get_mut(&id)
                         .ok_or_else(|| Self::make_err(step.verb, "container not created"))?;
                     record.child = Some(child);
-                    record.pid = pid;
-                    record.started = true;
+                    let _ = record.machine.start(pid.unwrap_or(0), now_nanos());
                 }
                 let sid = identity::sandbox_id(w).unwrap_or_default();
                 if !w.host_network
@@ -818,7 +824,9 @@ pub async fn reap_loop(engine: CrunCriEngine) {
             .lock()
             .await
             .iter()
-            .filter(|(_, r)| r.started && r.exit_code.is_none() && r.child.is_some())
+            .filter(|(_, r)| {
+                matches!(r.machine.phase(), ContainerPhase::Running { .. }) && r.child.is_some()
+            })
             .map(|(id, _)| id.clone())
             .collect();
         for id in ids {
@@ -827,13 +835,11 @@ pub async fn reap_loop(engine: CrunCriEngine) {
                 && let Some(child) = record.child.as_mut()
                 && let Ok(Some(status)) = child.try_wait()
             {
-                record.exit_code = Some(
-                    status
-                        .code()
-                        .or_else(|| status.signal().map(|sig| 128 + sig))
-                        .unwrap_or(0),
-                );
-                record.pid = None;
+                let code = status
+                    .code()
+                    .or_else(|| status.signal().map(|sig| 128 + sig))
+                    .unwrap_or(0);
+                let _ = record.machine.stop(code, now_nanos());
             }
         }
     }

@@ -27,6 +27,7 @@ pub mod interface;
 pub mod network;
 pub mod oci;
 pub mod portforward;
+pub mod state;
 pub mod stats;
 
 pub use engine::{CrunCriEngine, DEFAULT_CRUN_BIN, reap_loop};
@@ -43,6 +44,7 @@ pub use network::{
     veth_del, veth_move_netns, veth_names, veth_up_host,
 };
 pub use oci::{BundleFiles, render_config, short_id_name, write_bundle};
+pub use state::{ContainerMachine, ContainerPhase, SandboxMachine, SandboxPhase};
 
 /// Lifecycle state of a container as reported by ContainerStatus.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
