@@ -26,7 +26,6 @@ jobs:
   critest:
     name: Upstream critest (no Kubernetes cluster)
     runs-on: ubuntu-24.04
-    needs: unit
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
