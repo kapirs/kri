@@ -109,6 +109,20 @@ impl Oci {
         parse_crun_state(&out, id)
     }
 
+    /// Enrich a failed start with crun's own stderr, which the start
+    /// run appends to `logs/start-<id>.err`.
+    async fn start_error(&self, id: &str, e: IoError) -> IoError {
+        let diag = self.root.join("logs").join(format!("start-{id}.err"));
+        let detail = tokio::fs::read_to_string(&diag).await.unwrap_or_default();
+        if detail.trim().is_empty() {
+            return e;
+        }
+        IoError::Failed(format!(
+            "{e}; crun: {}",
+            detail.trim().chars().take(400).collect::<String>()
+        ))
+    }
+
     /// Create: validate the bundle and record the container as staged.
     pub async fn create(&self, id: &str, bundle: &Path) -> Result<(), IoError> {
         if !bundle.join("config.json").exists() {
@@ -189,8 +203,23 @@ impl Oci {
             command.stdout(Stdio::from(file));
             command.stderr(Stdio::from(file2));
         } else {
+            // No container log: stderr still must not vanish. A failed
+            // start is diagnosed from crun's own message (the rollback
+            // deletes the bundle before the caller can inspect it).
+            let diag = self.root.join("logs").join(format!("start-{id}.err"));
+            if let Some(parent) = diag.parent() {
+                let _ = tokio::fs::create_dir_all(parent).await;
+            }
+            let err_file = tokio::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&diag)
+                .await
+                .map_err(|e| context(&e, "open start diagnostic log"))?
+                .into_std()
+                .await;
             command.stdout(Stdio::null());
-            command.stderr(Stdio::null());
+            command.stderr(Stdio::from(err_file));
         }
         // The crun process and everything under it leave this process's
         // group, so a stop can target the payload without hitting kri.
@@ -208,10 +237,7 @@ impl Oci {
                     break;
                 }
                 Ok(_) => {}
-                Err(e) => {
-                    let _ = child.start_kill();
-                    return Err(e);
-                }
+                Err(e) => return Err(self.start_error(id, e).await),
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
