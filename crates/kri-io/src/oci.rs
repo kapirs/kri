@@ -101,30 +101,12 @@ impl Oci {
     }
 
     /// The state of one container according to crun, which is the truth
-    /// across restarts.
+    /// across restarts. crun 1.14's `state` only prints the table (no
+    /// `--format json`), so parse `id pid status bundle created` off the
+    /// first data line.
     async fn crun_state(&self, id: &str) -> Result<OciState, IoError> {
-        let out = self.crun(&["state", "--format", "json", id]).await?;
-        let value: serde_json::Value = serde_json::from_str(out.trim())
-            .map_err(|e| IoError::Failed(format!("crun state: {e}")))?;
-        let status = value
-            .get("status")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or_default();
-        let status = match status {
-            "created" => OciStatus::Created,
-            "running" | "paused" => OciStatus::Running,
-            _ => OciStatus::Stopped,
-        };
-        Ok(OciState {
-            id: id.to_owned(),
-            status,
-            pid: value
-                .get("pid")
-                .and_then(serde_json::Value::as_u64)
-                .and_then(|v| u32::try_from(v).ok())
-                .unwrap_or(0),
-            exit_code: None,
-        })
+        let out = self.crun(&["state", id]).await?;
+        parse_crun_state(&out, id)
     }
 
     /// Create: validate the bundle and record the container as staged.
@@ -682,4 +664,75 @@ pub fn file_tail(
         }
     });
     Box::pin(reader)
+}
+
+/// Parse `crun state <id>` table output: a header line, then
+/// `id pid status bundle created`. crun 1.14 offers no `--format json`
+/// on `state`.
+///
+/// # Errors
+///
+/// [`IoError::Failed`] when no data line follows the header.
+pub fn parse_crun_state(out: &str, id: &str) -> Result<OciState, IoError> {
+    let data = out
+        .lines()
+        .skip(1) // header
+        .find(|line| !line.trim().is_empty())
+        .ok_or_else(|| IoError::Failed(format!("crun state: no data line for {id}")))?;
+    let fields: Vec<&str> = data.split_whitespace().collect();
+    let status = match fields.get(2).copied().unwrap_or_default() {
+        "created" => OciStatus::Created,
+        "running" | "paused" => OciStatus::Running,
+        _ => OciStatus::Stopped,
+    };
+    Ok(OciState {
+        id: id.to_owned(),
+        status,
+        pid: fields
+            .get(1)
+            .and_then(|pid| pid.parse::<u64>().ok())
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(0),
+        exit_code: None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The table contract: field order id, pid, status, bundle, created.
+    #[test]
+    fn state_table_running() {
+        let out = "   ID    PID   STATUS   BUNDLE                        CREATED\n\
+                   abc    4321  running  /var/lib/kri/pods/abc         2026-12-01T00:00:00Z\n";
+        let state = parse_crun_state(out, "abc").unwrap();
+        assert_eq!(state.pid, 4321);
+        assert_eq!(state.status, OciStatus::Running);
+    }
+
+    #[test]
+    fn state_table_created_maps_to_created() {
+        let out = "   ID    PID   STATUS   BUNDLE  CREATED\nx      0     created  /b  t\n";
+        assert_eq!(
+            parse_crun_state(out, "x").unwrap().status,
+            OciStatus::Created
+        );
+    }
+
+    /// Only `created`/`running`/`paused` are live; anything else
+    /// (including a stopped/unknown word) counts as stopped.
+    #[test]
+    fn state_table_stopped() {
+        let out = "ID PID STATUS BUNDLE CREATED\nx 7 stopped /b t\n";
+        assert_eq!(
+            parse_crun_state(out, "x").unwrap().status,
+            OciStatus::Stopped
+        );
+    }
+
+    #[test]
+    fn state_table_no_data_line_is_error() {
+        assert!(parse_crun_state("ID PID STATUS BUNDLE CREATED\n", "x").is_err());
+    }
 }

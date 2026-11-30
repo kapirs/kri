@@ -9,9 +9,9 @@ build:
     #!/usr/bin/env bash
     set -euo pipefail
     branch=$(git branch --show-current)
-    echo "pushing {{branch}}..."
-    git push -u origin "{{branch}}"
-    run=$(gh run list --workflow=build.yml --branch="{{branch}}" --limit=1 --json databaseId -q '.[0].databaseId')
+    echo "pushing $branch..."
+    git push -u origin "$branch"
+    run=$(gh run list --workflow=build.yml --branch="$branch" --limit=1 --json databaseId -q '.[0].databaseId')
     echo "waiting for run $run..."
     gh run watch "$run" --exit-status
     rm -rf target/ci && mkdir -p target/ci

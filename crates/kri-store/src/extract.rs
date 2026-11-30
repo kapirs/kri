@@ -125,7 +125,12 @@ pub fn extract_layer(mut reader: impl Read, dest: &Path) -> Result<(), StoreErro
     for entry in archive.entries()? {
         let mut entry = entry?;
         let path = entry.path()?.into_owned();
-        let relative = safe_relative(&path)?;
+        let relative = match safe_relative(&path) {
+            Ok(relative) => relative,
+            // The rootfs entry itself ("./"): nothing to unpack.
+            Err(_) if normalizes_to_root(&path) => continue,
+            Err(e) => return Err(e),
+        };
         let name = relative
             .file_name()
             .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
@@ -183,6 +188,14 @@ fn safe_relative(path: &Path) -> Result<PathBuf, StoreError> {
     Ok(out)
 }
 
+/// Whether a path is only dot components (".", "./", "././"): it names
+/// the rootfs itself, which layers legitimately carry as their first
+/// entry.
+fn normalizes_to_root(path: &Path) -> bool {
+    path.components()
+        .all(|c| matches!(c, std::path::Component::CurDir))
+}
+
 fn traversal(path: &Path) -> StoreError {
     StoreError::Unsupported(format!(
         "layer entry {:?} escapes the rootfs",
@@ -235,5 +248,69 @@ fn empty_dir(dir: &Path) -> std::io::Result<()> {
             }
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One raw ustar header (512 bytes) with `name` and no body: the
+    /// tar crate refuses to build hostile paths for us.
+    fn raw_entry(name: &str) -> Vec<u8> {
+        let mut block = [0_u8; 512];
+        let name_bytes = name.as_bytes();
+        block[..name_bytes.len()].copy_from_slice(name_bytes);
+        block[100..108].copy_from_slice(b"00000644"); // mode
+        block[108..116].copy_from_slice(b"00000000"); // uid
+        block[116..124].copy_from_slice(b"00000000"); // gid
+        block[124..136].copy_from_slice(b"000000000000"); // size
+        block[136..148].copy_from_slice(b"000000000000"); // mtime
+        block[156] = b'0'; // regular file
+        block[148..156].fill(b' '); // the checksum sums with itself spaced
+        let sum: u32 = block.iter().map(|b| u32::from(*b)).sum();
+        block[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+        block.to_vec()
+    }
+
+    /// Layers legitimately lead with "./" (the rootfs itself); it must
+    /// be skipped, not rejected, and later entries still land.
+    #[test]
+    fn root_dot_entry_is_skipped_not_rejected() {
+        let mut tarball = tar::Builder::new(Vec::new());
+        let mut dir = tar::Header::new_gnu();
+        dir.set_entry_type(tar::EntryType::Directory);
+        dir.set_size(0);
+        tarball
+            .append_data(&mut dir, "./", std::io::empty())
+            .unwrap();
+        let mut file = tar::Header::new_gnu();
+        file.set_entry_type(tar::EntryType::Regular);
+        file.set_size(2);
+        file.set_mode(0o644);
+        tarball
+            .append_data(&mut file, "./etc/motd", &b"hi"[..])
+            .unwrap();
+        let bytes = tarball.into_inner().unwrap();
+        let dest = std::env::temp_dir().join(format!("kri-extract-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dest);
+        std::fs::create_dir_all(&dest).unwrap();
+        extract_layer(&bytes[..], &dest).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dest.join("etc/motd")).unwrap(),
+            "hi"
+        );
+        let _ = std::fs::remove_dir_all(&dest);
+    }
+
+    /// A real traversal attempt must still be rejected.
+    #[test]
+    fn parent_traversal_is_rejected() {
+        let mut bytes = raw_entry("../escape");
+        bytes.extend([0_u8; 1024]);
+        let dest = std::env::temp_dir().join(format!("kri-extract-{}", std::process::id()));
+        std::fs::create_dir_all(&dest).unwrap();
+        assert!(extract_layer(&bytes[..], &dest).is_err());
+        let _ = std::fs::remove_dir_all(&dest);
     }
 }
