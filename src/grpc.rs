@@ -12,13 +12,11 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use hyper_util::rt::TokioIo;
 use k8s_cri::v1 as cri;
 use k8s_cri::v1::image_service_server::ImageService;
 use k8s_cri::v1::runtime_service_server::RuntimeService;
 use tokio::net::UnixListener;
 use tonic::{Request, Response, Status};
-use tower::{ServiceExt, service_fn};
 
 use crate::engine::CrunCriEngine;
 use crate::exec::{ExecConfig, ExecError, StdioBridge, unit_for_id};
@@ -1560,34 +1558,23 @@ impl ImageService for CriGrpcService {
 /// dropped. Each accepted connection gets a fresh hyper/tonic service
 /// built from a clone of `service` (state is shared behind mutexes).
 pub async fn serve_socket(service: CriGrpcService, listener: UnixListener) -> anyhow::Result<()> {
-    let router = tonic::service::Routes::default()
+    // Serve through tonic's own transport over the unix-socket incoming
+    // stream. Hand-rolling a hyper auto(h1+h2) server and adapting tonic
+    // Routes through TowerToHyperService drops the HTTP/2 trailer framing
+    // gRPC requires, which stricter Go clients (the kubelet) reject with
+    // RST_STREAM PROTOCOL_ERROR even though crictl tolerates it. tonic's
+    // server sets the correct HTTP/2 windows, keepalive and trailers.
+    let incoming = tokio_stream::wrappers::UnixListenerStream::new(listener);
+    tonic::transport::Server::builder()
         .add_service(cri::runtime_service_server::RuntimeServiceServer::from_arc(
             Arc::new(service.clone()),
         ))
         .add_service(cri::image_service_server::ImageServiceServer::from_arc(
             Arc::new(service),
-        ));
-    let router = Arc::new(router);
-    loop {
-        let (stream, _) = listener.accept().await?;
-        let router = Arc::clone(&router);
-        tokio::spawn(async move {
-            let io = TokioIo::new(stream);
-            // tonic's Routes is a tower Service<Request<Body>>; adapt it
-            // to hyper's Service<Request<Incoming>> for the UDS acceptor.
-            let per_connection = (*router).clone();
-            let svc = hyper_util::service::TowerToHyperService::new(service_fn(move |req| {
-                per_connection.clone().oneshot(req)
-            }));
-            if let Err(e) =
-                hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new())
-                    .serve_connection(io, svc)
-                    .await
-            {
-                tracing::warn!("CRI gRPC connection error: {e}");
-            }
-        });
-    }
+        ))
+        .serve_with_incoming(incoming)
+        .await?;
+    Ok(())
 }
 
 /// Convenience: prepare a socket path (create parents, remove a stale
