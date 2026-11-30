@@ -11,7 +11,16 @@ build:
     branch=$(git branch --show-current)
     echo "pushing $branch..."
     git push -u origin "$branch"
-    run=$(gh run list --workflow=build.yml --branch="$branch" --limit=1 --json databaseId -q '.[0].databaseId')
+    # Select the run by the pushed head SHA: listing right after the
+    # push can still return the previous run (race).
+    sha=$(git rev-parse HEAD)
+    for _ in 1 2 3 4 5 6; do
+        run=$(gh run list --workflow=build.yml --branch="$branch" --limit=10 \
+            --json databaseId,headSha -q ".[] | select(.headSha==\"$sha\") | .databaseId" | head -1)
+        [ -n "$run" ] && break
+        sleep 10
+    done
+    [ -n "$run" ] || { echo "no CI run found for $sha"; exit 1; }
     echo "waiting for run $run..."
     gh run watch "$run" --exit-status
     rm -rf target/ci && mkdir -p target/ci
