@@ -697,14 +697,30 @@ pub fn file_tail(
     Box::pin(reader)
 }
 
-/// Parse `crun state <id>` table output: a header line, then
-/// `id pid status bundle created`. crun 1.14 offers no `--format json`
-/// on `state`.
+/// Parse `crun state <id>` output. crun >= 1.2x prints JSON; crun
+/// 1.14 printed the `id pid status bundle created` table — accept both.
 ///
 /// # Errors
 ///
-/// [`IoError::Failed`] when no data line follows the header.
+/// [`IoError::Failed`] when neither form parses.
 pub fn parse_crun_state(out: &str, id: &str) -> Result<OciState, IoError> {
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(out.trim()) {
+        let status = match value.get("status").and_then(serde_json::Value::as_str) {
+            Some("created") => OciStatus::Created,
+            Some("running" | "paused") => OciStatus::Running,
+            _ => OciStatus::Stopped,
+        };
+        return Ok(OciState {
+            id: id.to_owned(),
+            status,
+            pid: value
+                .get("pid")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+                .unwrap_or(0),
+            exit_code: None,
+        });
+    }
     let data = out
         .lines()
         .skip(1) // header
@@ -756,6 +772,23 @@ mod tests {
             parse_crun_state(out, "x").unwrap().status,
             OciStatus::Created
         );
+    }
+
+    /// crun >= 1.2x prints JSON state; the pid and status must decode.
+    #[test]
+    fn state_json_running() {
+        let out = r#"{
+  "ociVersion": "1.0.0",
+  "id": "abc",
+  "pid": 2239016,
+  "status": "running",
+  "bundle": "/tmp/manual13",
+  "rootfs": "rootfs",
+  "created": "2026-11-30T20:43:30.404204Z"
+}"#;
+        let state = parse_crun_state(out, "abc").unwrap();
+        assert_eq!(state.pid, 2_239_016);
+        assert_eq!(state.status, OciStatus::Running);
     }
 
     /// Only `created`/`running`/`paused` are live; anything else
