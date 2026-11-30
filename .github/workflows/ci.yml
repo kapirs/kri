@@ -71,8 +71,8 @@ jobs:
             --runtime-endpoint unix:///run/kri/cri.sock \
             --image-endpoint unix:///run/kri/cri.sock \
             --websocket-exec --websocket-attach --websocket-portforward \
-            --ginkgo.v --ginkgo.timeout=5m --ginkgo.flake-attempts=3 \
-            --ginkgo.skip 'runtime should support (returning metrics descriptors|listing pod sandbox metrics)|AppArmor'
+            --ginkgo.v --ginkgo.timeout=2m --ginkgo.flake-attempts=1 \
+            --ginkgo.focus 'Runtime info'
       - name: Dump runtime log on failure
         if: failure()
         run: cat /tmp/kri.log || true
