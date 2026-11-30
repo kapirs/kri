@@ -87,10 +87,11 @@ impl Oci {
             return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
         }
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-        if stderr.contains("no such")
-            || stderr.contains("not exist")
-            || stderr.contains("not found")
-        {
+        // Case-insensitive: crun phrases the same absence several ways
+        // ("container does not exist", "cannot open status file: No
+        // such file or directory").
+        let lower = stderr.to_lowercase();
+        if lower.contains("no such") || lower.contains("not exist") || lower.contains("not found") {
             return Err(IoError::NotFound(stderr));
         }
         Err(IoError::Failed(format!(
