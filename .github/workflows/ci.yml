@@ -22,12 +22,12 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test --all-targets
-      - name: Build kri-server binary
-        run: cargo build --release --bin kri-server
+      - name: Build kri binary
+        run: cargo build --release --bin kri
       - uses: actions/upload-artifact@v4
         with:
-          name: kri-server-linux-amd64
-          path: target/release/kri-server
+          name: kri-linux-amd64
+          path: target/release/kri
 
   critest:
     name: Upstream critest (no Kubernetes cluster)
@@ -41,8 +41,8 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
       - name: Build kri
         run: |
-          cargo build --bin kri-server
-          sudo install -m 0755 target/debug/kri-server /usr/local/bin/kri-server
+          cargo build --bin kri
+          sudo install -m 0755 target/debug/kri /usr/local/bin/kri
       - name: Install crun, protoc and critest
         run: |
           set -euxo pipefail
@@ -63,7 +63,7 @@ jobs:
       - name: Start kri
         run: |
           set -euxo pipefail
-          sudo bash -c 'mkdir -p /run/kri /var/lib/kri; echo "127.0.0.1 $(hostname)" >> /etc/hosts; nohup /usr/local/bin/kri-server --socket unix:///run/kri/cri.sock --root /var/lib/kri > /tmp/kri.log 2>&1 < /dev/null &'
+          sudo bash -c 'mkdir -p /run/kri /var/lib/kri; echo "127.0.0.1 $(hostname)" >> /etc/hosts; nohup /usr/local/bin/kri server --socket unix:///run/kri/cri.sock --root /var/lib/kri > /tmp/kri.log 2>&1 < /dev/null &'
           for i in $(seq 1 100); do
             test -S /run/kri/cri.sock && break
             sleep 0.1

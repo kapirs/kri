@@ -5,6 +5,10 @@ edition = "2024"
 license = "MIT"
 description = "A CRI runtime in Rust: OCI containers via crun, targeting 100% upstream critest conformance"
 
+[[bin]]
+name = "kri"
+path = "src/bin/kri.rs"
+
 [dependencies]
 # The image pull and disk cache is vendored so CI builds never depend on
 # a git fetch. Only the cache/rootfs is consumed here: kri renders the OCI
