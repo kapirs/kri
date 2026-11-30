@@ -666,6 +666,10 @@ fn pause_namespaces(
         ("pid".to_owned(), pick(modes.pid)),
         ("ipc".to_owned(), pick(modes.ipc)),
         ("network".to_owned(), pick(modes.network)),
+        // The rendered spec always sets `hostname`, and crun rejects a
+        // hostname without a UTS namespace — the pause process owns a
+        // new one (CRI has no UTS option; runtimes create it anyway).
+        ("uts".to_owned(), Namespace::New),
     ];
     if modes.user == NsMode::New && !(uid.is_empty() && gid.is_empty()) {
         out.push(("user".to_owned(), Namespace::New));
@@ -691,6 +695,9 @@ fn container_namespaces(
         ("pid".to_owned(), join(modes.pid, holder)),
         ("ipc".to_owned(), join(modes.ipc, holder)),
         ("network".to_owned(), join(modes.network, holder)),
+        // The spec sets `hostname`; crun rejects a hostname without a
+        // UTS namespace, so join the pause process's.
+        ("uts".to_owned(), join(NsMode::Sandbox, holder)),
     ]
 }
 
