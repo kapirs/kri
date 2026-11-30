@@ -22,6 +22,12 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test --all-targets
+      - name: Build kri binary
+        run: cargo build --bin kri-server
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kri-server
+          path: target/debug/kri-server
 
   critest:
     name: Upstream critest (no Kubernetes cluster)
@@ -49,10 +55,14 @@ jobs:
           sudo sysctl -w net.ipv4.conf.all.route_localnet=1
           sudo sysctl -w net.bridge.bridge-nf-call-iptables=1
           sudo iptables -t nat -A POSTROUTING -s 127.0.0.0/8 -j MASQUERADE || true
-      - name: Build kri
+      - uses: actions/download-artifact@v4
+        with:
+          name: kri-server
+          path: /tmp
+      - name: Install kri
         run: |
-          cargo build --bin kri-server
-          sudo install -m 0755 target/debug/kri-server /usr/local/bin/kri-server
+          chmod +x /tmp/kri-server
+          sudo install -m 0755 /tmp/kri-server /usr/local/bin/kri-server
       - name: Start kri
         run: |
           set -euxo pipefail
