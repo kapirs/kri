@@ -1,0 +1,65 @@
+[package]
+name = "kri"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "A CRI runtime in Rust: OCI containers via crun, targeting 100% upstream critest conformance"
+
+[features]
+default = ["runtime"]
+runtime = ["dep:tokio", "dep:tonic", "dep:k8s-cri"]
+client = ["dep:tokio", "dep:tonic", "dep:k8s-cri"]
+
+[dependencies]
+# The image pull and disk cache is a git dependency, not a copy. Only the
+# cache/rootfs is consumed here: kri renders the OCI bundle and supervises
+# crun directly in that rootfs.
+qreta-oci = { git = "https://github.com/qretaio/oci.git", rev = "faceaf7" }
+async-trait = "0.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+tokio = { version = "1", optional = true, features = ["fs", "io-util", "process", "rt", "rt-multi-thread", "signal", "sync", "time", "macros"] }
+tracing = "0.1"
+tracing-subscriber = "0.3"
+# The CRI gRPC server: k8s-cri's generated v1 service traits and message
+# types, served over a unix socket exactly like CRI-O/containerd.
+k8s-cri = { version = "0.11", optional = true }
+tonic = { version = "0.14", optional = true }
+prost = "0.14"
+tokio-stream = "0.1"
+hyper-util = { version = "0.1", features = ["tokio", "service", "server-auto"] }
+tower = "0.5"
+# Interactive WebSocket bridge for CRI Exec/Attach. Only the server-side
+# handshake is needed: no connect/TLS features are enabled.
+tokio-tungstenite = { version = "0.24", default-features = false, features = ["handshake"] }
+futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
+serde_yaml = "0.9"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_qualifications = "deny"
+unused_import_braces = "deny"
+
+[lints.clippy]
+all = { level = "deny", priority = -2 }
+pedantic = { level = "deny", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+doc_markdown = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+module_name_repetitions = "allow"
+multiple_crate_versions = "allow"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
