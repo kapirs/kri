@@ -6,10 +6,10 @@ license = "MIT"
 description = "A CRI runtime in Rust: OCI containers via crun, targeting 100% upstream critest conformance"
 
 [dependencies]
-# The image pull and disk cache is a git dependency, not a copy. Only the
-# cache/rootfs is consumed here: kri renders the OCI bundle and supervises
-# crun directly in that rootfs.
-qreta-oci = { git = "https://github.com/qretaio/oci.git", rev = "faceaf7" }
+# The image pull and disk cache is vendored so CI builds never depend on
+# a git fetch. Only the cache/rootfs is consumed here: kri renders the OCI
+# bundle and supervises crun directly in that rootfs.
+qreta-oci = { path = "vendor/qreta-oci" }
 async-trait = "0.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

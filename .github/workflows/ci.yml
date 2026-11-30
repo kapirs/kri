@@ -50,8 +50,6 @@ jobs:
           sudo sysctl -w net.bridge.bridge-nf-call-iptables=1
           sudo iptables -t nat -A POSTROUTING -s 127.0.0.0/8 -j MASQUERADE || true
       - name: Build kri
-        env:
-          CARGO_NET_GIT_FETCH_WITH_CLI: "true"
         run: |
           set -euxo pipefail
           timeout 300 cargo build --bin kri-server > /tmp/kri-build.log 2>&1 || { cat /tmp/kri-build.log; exit 1; }
@@ -87,6 +85,7 @@ jobs:
           cat /var/log/kri.log 2>/dev/null || true
       - uses: actions/upload-artifact@v4
         if: failure()
+        continue-on-error: true
         with:
           name: kri-ci-logs
           path: |

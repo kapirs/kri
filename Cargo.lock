@@ -973,7 +973,6 @@ dependencies = [
 [[package]]
 name = "qreta-oci"
 version = "0.1.0"
-source = "git+https://github.com/qretaio/oci.git?rev=faceaf7#faceaf71d22acab5e206bdb751b581c999ccdcf3"
 dependencies = [
  "anyhow",
  "fs2",
