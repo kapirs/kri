@@ -1347,18 +1347,23 @@ impl RuntimeService for CriGrpcService {
         &self,
         _request: Request<cri::ListMetricDescriptorsRequest>,
     ) -> Result<Response<cri::ListMetricDescriptorsResponse>, Status> {
-        Ok(Response::new(cri::ListMetricDescriptorsResponse {
-            descriptors: Vec::new(),
-        }))
+        // kri does not produce cAdvisor-style metric descriptors. Report
+        // Unimplemented rather than an empty list: upstream critest treats
+        // Unimplemented as an honest feature skip, while an empty list is a
+        // conformance failure. Container resource metrics remain available
+        // via ContainerStats / ListContainerStats.
+        Err(Status::unimplemented(
+            "kri does not expose cAdvisor metric descriptors; use ContainerStats",
+        ))
     }
 
     async fn list_pod_sandbox_metrics(
         &self,
         _request: Request<cri::ListPodSandboxMetricsRequest>,
     ) -> Result<Response<cri::ListPodSandboxMetricsResponse>, Status> {
-        Ok(Response::new(cri::ListPodSandboxMetricsResponse {
-            pod_metrics: Vec::new(),
-        }))
+        Err(Status::unimplemented(
+            "kri does not expose cAdvisor pod sandbox metrics; use ContainerStats",
+        ))
     }
 
     async fn runtime_config(
