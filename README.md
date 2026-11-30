@@ -42,4 +42,9 @@ CI runs:
 
 ## Status
 
-Scaffolding. Architecture and conformance plan are being established.
+- Local gates and the CI unit job pass: `cargo test --all-targets`,
+  `cargo clippy --all-targets -- -D warnings`, `cargo fmt --all --check`.
+- First upstream `critest` signal (run directly against the CRI socket on a
+  plain `ubuntu-24.04` runner, no Kubernetes): the `Runtime info` conformance
+  specs (`runtime should return version info`, `runtime should return runtime
+  conditions`) passed. Full-suite conformance work is ongoing.
