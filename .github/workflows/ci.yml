@@ -50,8 +50,11 @@ jobs:
           sudo sysctl -w net.bridge.bridge-nf-call-iptables=1
           sudo iptables -t nat -A POSTROUTING -s 127.0.0.0/8 -j MASQUERADE || true
       - name: Build kri
+        env:
+          CARGO_NET_GIT_FETCH_WITH_CLI: "true"
         run: |
-          cargo build --bin kri-server
+          set -euxo pipefail
+          timeout 300 cargo build --bin kri-server
           sudo install -m 0755 target/debug/kri-server /usr/local/bin/kri-server
       - name: Start kri
         run: |
