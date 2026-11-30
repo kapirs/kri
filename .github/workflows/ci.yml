@@ -51,8 +51,8 @@ jobs:
           sudo iptables -t nat -A POSTROUTING -s 127.0.0.0/8 -j MASQUERADE || true
       - name: Build kri
         run: |
-          cargo build --release --bin kri-server
-          sudo install -m 0755 target/release/kri-server /usr/local/bin/kri-server
+          cargo build --bin kri-server
+          sudo install -m 0755 target/debug/kri-server /usr/local/bin/kri-server
       - name: Start kri
         run: |
           set -euxo pipefail
