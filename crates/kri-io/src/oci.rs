@@ -228,7 +228,10 @@ impl Oci {
         let mut child = command.spawn().map_err(|e| context(&e, "spawn crun run"))?;
         let stdin_writer: Option<StdinWriter> =
             child.stdin.take().map(|s| StdinWriter::new(Box::new(s)));
-        // The init PID appears once crun has forked the payload.
+        // The init PID appears once crun has forked the payload. A
+        // NotFound in the first polls just means crun has not written
+        // its state file yet — retry, and only give up when the polls
+        // run out (the child's own stderr explains a real failure).
         let mut pid = 0;
         for _ in 0..30 {
             match self.crun_state(id).await {
@@ -236,7 +239,9 @@ impl Oci {
                     pid = state.pid;
                     break;
                 }
-                Ok(_) => {}
+                // Registered but not yet running, or not yet in the
+                // registry at all: keep polling.
+                Ok(_) | Err(IoError::NotFound(_)) => {}
                 Err(e) => return Err(self.start_error(id, e).await),
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
