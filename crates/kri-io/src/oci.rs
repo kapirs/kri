@@ -859,13 +859,16 @@ pub fn parse_crun_state(out: &str, id: &str) -> Result<OciState, IoError> {
 
 /// One CRI log line: `<RFC3339 UTC> <stream> F <data>`. `jiff` renders
 /// the timestamp; RFC3339Nano parsers (kubelet, cri-tools) accept it.
-fn cri_record(stream: Stream, line: &[u8]) -> Vec<u8> {
+fn cri_record(stream: Stream, line: &[u8], partial: bool) -> Vec<u8> {
     let stamp = jiff::Timestamp::from(jiff::Zoned::now()).to_string();
     let mut out = Vec::with_capacity(line.len() + 64);
     out.extend_from_slice(stamp.as_bytes());
     out.push(b' ');
     out.extend_from_slice(stream.tag().as_bytes());
-    out.extend_from_slice(b" F ");
+    // `P` marks a line that continues in the next record; readers
+    // concatenate partial records, so a write without a trailing
+    // newline must still land in the log the moment it arrives.
+    out.extend_from_slice(if partial { b" P " } else { b" F " });
     out.extend_from_slice(line);
     if line.last() != Some(&b'\n') {
         out.push(b'\n');
@@ -881,15 +884,31 @@ struct CriFramer {
     buf: Vec<u8>,
 }
 
+/// One segment of a container stream: a complete line, or the newly
+/// arrived bytes of a line still being written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Segment {
+    Full(Vec<u8>),
+    Partial(Vec<u8>),
+}
+
 impl CriFramer {
-    fn push(&mut self, chunk: &[u8]) -> Vec<Vec<u8>> {
-        let mut lines = Vec::new();
+    /// Full lines are released as they arrive; whatever follows the
+    /// last newline is released too, as partial bytes, so a reader of
+    /// the log sees unterminated output without waiting for EOF. The
+    /// released bytes are not re-released: each byte of the stream
+    /// lands in exactly one record.
+    fn push(&mut self, chunk: &[u8]) -> Vec<Segment> {
+        let mut out = Vec::new();
         self.buf.extend_from_slice(chunk);
         while let Some(pos) = self.buf.iter().position(|b| *b == b'\n') {
             let line: Vec<u8> = self.buf.drain(..=pos).collect();
-            lines.push(line);
+            out.push(Segment::Full(line));
         }
-        lines
+        if !self.buf.is_empty() {
+            out.push(Segment::Partial(std::mem::take(&mut self.buf)));
+        }
+        out
     }
 
     /// What is left when the stream ends; `None` when everything was
@@ -916,8 +935,12 @@ async fn pump_cri_log<R: tokio::io::AsyncRead + Unpin>(
         match reader.read(&mut buf).await {
             Ok(0) | Err(_) => break,
             Ok(n) => {
-                for line in framer.push(buf.get(..n).unwrap_or_default()) {
-                    let record = cri_record(stream, &line);
+                for segment in framer.push(buf.get(..n).unwrap_or_default()) {
+                    let (bytes, partial) = match segment {
+                        Segment::Full(bytes) => (bytes, false),
+                        Segment::Partial(bytes) => (bytes, true),
+                    };
+                    let record = cri_record(stream, &bytes, partial);
                     if file.write_all(&record).await.is_err() {
                         return;
                     }
@@ -926,7 +949,7 @@ async fn pump_cri_log<R: tokio::io::AsyncRead + Unpin>(
         }
     }
     if let Some(rest) = framer.finish() {
-        let record = cri_record(stream, &rest);
+        let record = cri_record(stream, &rest, false);
         let _ = file.write_all(&record).await;
     }
     let _ = file.flush().await;
@@ -1041,22 +1064,26 @@ mod tests {
     #[test]
     fn cri_log_lines_are_framed_across_chunks() {
         let mut framer = CriFramer::default();
-        assert_eq!(framer.push(b"hello"), Vec::<Vec<u8>>::new());
-        let lines = framer.push(b" world\nsec");
-        assert_eq!(lines, vec![b"hello world\n".to_vec()]);
-        assert_eq!(framer.push(b"ond\n"), vec![b"second\n".to_vec()]);
-        assert_eq!(framer.push(b"third"), Vec::<Vec<u8>>::new());
-        assert_eq!(framer.finish(), Some(b"third".to_vec()));
+        assert_eq!(framer.push(b"hel"), vec![Segment::Partial(b"hel".to_vec())]);
+        let segments = framer.push(b"lo world\nsec");
+        assert_eq!(
+            segments,
+            vec![Segment::Full(b"lo world\n".to_vec()), Segment::Partial(b"sec".to_vec())]
+        );
+        assert_eq!(framer.push(b"ond\n"), vec![Segment::Full(b"second\n".to_vec())]);
+        assert_eq!(framer.push(b"third"), vec![Segment::Partial(b"third".to_vec())]);
         assert_eq!(framer.finish(), None);
     }
 
     #[test]
     fn cri_record_has_header_and_newline() {
-        let record = String::from_utf8(cri_record(Stream::Stdout, b"hi")).unwrap();
+        let record = String::from_utf8(cri_record(Stream::Stdout, b"hi", false)).unwrap();
         let (stamp, rest) = record.split_once(' ').unwrap();
         assert!(stamp.contains('T') && stamp.ends_with('Z'), "{stamp}");
         assert_eq!(rest, "stdout F hi\n");
-        let record = String::from_utf8(cri_record(Stream::Stderr, b"oops\n")).unwrap();
+        let record = String::from_utf8(cri_record(Stream::Stderr, b"oops\n", false)).unwrap();
         assert!(record.ends_with("stderr F oops\n"), "{record}");
+        let record = String::from_utf8(cri_record(Stream::Stdout, b"hel", true)).unwrap();
+        assert!(record.ends_with("stdout P hel\n"), "{record}");
     }
 }

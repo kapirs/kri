@@ -501,7 +501,9 @@ impl<I: RuntimeIo> StreamServer<I> {
             {
                 tracing::debug!(len = payload.len(), "attach stdin frame");
                 let mut writer = writer;
-                let _ = writer.write_all(payload).await;
+                if let Err(e) = writer.write_all(payload).await {
+                    tracing::debug!(error = %e, "attach stdin write failed");
+                }
                 continue;
             }
             let Ok(n) = n else {
