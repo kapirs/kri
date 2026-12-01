@@ -221,19 +221,31 @@ fn is_owned_id(id: &str) -> bool {
 
 /// The cgroup v2 `memory.events` `oom_kill` counter of a container, 0
 /// when the cgroup cannot be read (cgroup v1, a missing controller).
+/// The container's cgroup is deleted together with the container when
+/// it exits, so an unreadable cgroup falls back to the parent (pod)
+/// cgroup, whose `memory.events` aggregates the descendants' counts.
 async fn oom_kill_count<I: RuntimeIo>(io: &I, cgroup_path: &str) -> u64 {
     if cgroup_path.is_empty() {
         return 0;
     }
-    let path = std::path::Path::new("/sys/fs/cgroup").join(cgroup_path.trim_start_matches('/'));
-    let Ok(bytes) = io.fs_read(&path).await else {
-        return 0;
-    };
+    let container = std::path::Path::new("/sys/fs/cgroup").join(cgroup_path.trim_start_matches('/'));
+    if let Some(count) = oom_events_of(io, &container).await {
+        return count;
+    }
+    if let Some(pod) = container.parent() {
+        return oom_events_of(io, pod).await.unwrap_or(0);
+    }
+    0
+}
+
+/// The `oom_kill` count in a cgroup's `memory.events`, `None` when the
+/// cgroup cannot be read.
+async fn oom_events_of<I: RuntimeIo>(io: &I, dir: &std::path::Path) -> Option<u64> {
+    let bytes = io.fs_read(&dir.join("memory.events")).await.ok()?;
     String::from_utf8_lossy(&bytes)
         .lines()
         .find_map(|l| l.strip_prefix("oom_kill "))
         .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(0)
 }
 
 impl<I: RuntimeIo> Clone for CriRuntime<I> {

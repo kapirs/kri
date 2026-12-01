@@ -1825,7 +1825,12 @@ mod tests {
 
 #[cfg(test)]
 mod cgroup_path_tests {
-    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
+    #![allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing
+    )]
 
     use super::*;
     use kri_core::cri::v1;
@@ -1862,5 +1867,60 @@ mod cgroup_path_tests {
             cgroups_path.ends_with(&format!("/{sid}/{cid}")),
             "cgroupsPath must name the pod and the container: {cgroups_path}"
         );
+    }
+}
+
+#[cfg(test)]
+mod oom_reason_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
+
+    use super::*;
+    use kri_core::cri::v1;
+    use std::path::PathBuf;
+
+    /// Requirement: a container the kernel OOM-killed must report the
+    /// `OOMKilled` reason. The container's own cgroup is deleted with it
+    /// on exit, so the exit watcher falls back to the pod cgroup, whose
+    /// `memory.events` aggregates the descendants' oom_kill counts.
+    #[tokio::test]
+    async fn oom_kill_reason_survives_the_deleted_container_cgroup() {
+        let io = FakeIo::new();
+        io.add_image(image("registry.test/app:1"));
+        let rt = runtime(&io);
+        let sid = start_pod(&rt, "oom").await;
+        let cid = rt
+            .create_container(&v1::CreateContainerRequest {
+                pod_sandbox_id: sid.clone(),
+                config: Some(container_config("app", "registry.test/app:1")),
+                sandbox_config: None,
+            })
+            .await
+            .unwrap()
+            .container_id;
+        // The container cgroup is already gone; only the pod's remains.
+        let pod_events = PathBuf::from(format!("/sys/fs/cgroup/kri/{sid}/memory.events"));
+        io.put_file(&pod_events, b"oom_kill 1\n");
+        rt.start_container(&v1::StartContainerRequest { container_id: cid.clone() })
+            .await
+            .unwrap();
+        io.kill(&cid, 9);
+        let mut reason = String::new();
+        for _ in 0..50 {
+            reason = rt
+                .container_status(&v1::ContainerStatusRequest {
+                    container_id: cid.clone(),
+                    verbose: false,
+                })
+                .await
+                .unwrap()
+                .status
+                .unwrap()
+                .reason;
+            if reason == "OOMKilled" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(reason, "OOMKilled");
     }
 }
