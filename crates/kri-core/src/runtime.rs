@@ -864,7 +864,12 @@ impl<I: RuntimeIo> CriRuntime<I> {
                 "pod_sandbox_id must not be empty",
             ));
         }
-        let record = self.sandbox(id)?;
+        // CRI requires stopping an unknown sandbox to succeed: the
+        // kubelet stops sandboxes it may have already stopped
+        // elsewhere (critest idempotence).
+        let Ok(record) = self.sandbox(id) else {
+            return Ok(cri::StopPodSandboxResponse {});
+        };
         if record.phase == SandboxPhase::NotReady {
             return Ok(cri::StopPodSandboxResponse {});
         }

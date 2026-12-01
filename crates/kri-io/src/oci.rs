@@ -242,6 +242,21 @@ impl Oci {
         // under CRI that is an Exited container, not a start failure.
         let mut exited: Option<i32> = None;
         for _ in 0..100 {
+            // A payload that exits within one poll interval unregisters
+            // itself: `crun run` removes the state file at exit, so the
+            // registry can report NotFound forever. The run child's own
+            // clean exit is then the only evidence the start happened —
+            // a CRI start of an already-Exited container, pid 0.
+            if let Ok(Some(status)) = child.try_wait() {
+                let code = status.code().unwrap_or(-1);
+                if code == 0 {
+                    exited = Some(0);
+                    break;
+                }
+                return Err(self
+                    .start_error(id, IoError::Failed(format!("crun run exited with {code}")))
+                    .await);
+            }
             match self.crun_state(id).await {
                 Ok(state) if state.status == OciStatus::Running && state.pid > 0 => {
                     pid = state.pid;

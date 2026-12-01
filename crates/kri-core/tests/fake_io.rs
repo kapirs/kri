@@ -1073,6 +1073,21 @@ mod tests {
         .unwrap();
     }
 
+    /// Requirement: stopping a sandbox the runtime never saw (already
+    /// removed, or a UUID from a dead kubelet round) succeeds — the
+    /// kubelet reconciles with blind stops and treats NotFound as a
+    /// node event (critest idempotence).
+    #[tokio::test]
+    async fn stop_unknown_pod_sandbox_is_idempotent() {
+        let io = FakeIo::new();
+        let rt = runtime(&io);
+        rt.stop_pod_sandbox(&v1::StopPodSandboxRequest {
+            pod_sandbox_id: "00000000-0000-0000-0000-000000000000".to_owned(),
+        })
+        .await
+        .expect("stopping an unknown sandbox succeeds");
+    }
+
     /// Requirement: RemovePodSandbox removes the pause process, the
     /// containers, and the state; a later removal of the same id is a
     /// success, and the name is free again.
