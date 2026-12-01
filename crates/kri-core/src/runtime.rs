@@ -120,6 +120,8 @@ pub enum StreamSession {
         log: LogTail,
         /// The container's stdin, when it asked for one.
         stdin: Option<StdinWriter>,
+        /// The attached container: attach ends when it exits.
+        container_id: String,
     },
 }
 
@@ -1425,6 +1427,11 @@ impl<I: RuntimeIo> CriRuntime<I> {
         }
     }
 
+    /// The exit of `id`: an attach session ends when its container does.
+    pub async fn wait_container_exit(&self, id: &str) -> Option<i32> {
+        self.wait_exit(id).await
+    }
+
     /// `RemoveContainer`: stop any running process, release the rootfs
     /// and remove all state. Idempotent.
     pub async fn remove_container(
@@ -1786,6 +1793,7 @@ impl<I: RuntimeIo> CriRuntime<I> {
             StreamSession::Attach {
                 log: tail,
                 stdin: stdin.filter(|_| request.stdin),
+                container_id: id.to_owned(),
             },
         );
         Ok(cri::AttachResponse {

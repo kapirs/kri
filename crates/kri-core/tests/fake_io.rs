@@ -1423,7 +1423,7 @@ mod tests {
         let token = attach_url.rsplit('/').next().unwrap().to_owned();
         assert!(attach_url.starts_with("http://127.0.0.1:9/attach/"));
         let session = rt.take_stream_session(&token).unwrap();
-        let kri_core::StreamSession::Attach { log, stdin } = session else {
+        let kri_core::StreamSession::Attach { log, stdin, .. } = session else {
             panic!("attach session expected");
         };
         let mut buf = Vec::new();

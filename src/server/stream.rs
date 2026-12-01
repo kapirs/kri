@@ -465,13 +465,22 @@ impl<I: RuntimeIo> StreamServer<I> {
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
-        let Some(StreamSession::Attach { log, stdin }) = self.rt.take_stream_session(token) else {
+        let Some(StreamSession::Attach {
+            log,
+            stdin,
+            container_id,
+        }) = self.rt.take_stream_session(token)
+        else {
             tracing::warn!(%token, "attach token unknown or consumed");
             return Ok(());
         };
         let framed = chosen.framed();
         tracing::debug!(framed, "attach session streaming");
         let mut reader = log;
+        let mut stdin = stdin;
+        // The session ends when the container exits — most often because
+        // the client closed stdin and the payload hit EOF.
+        let mut exit = std::pin::pin!(self.rt.wait_container_exit(&container_id));
         let mut pending: Vec<u8> = Vec::new();
         let mut buf = vec![0_u8; 8192];
         // The container log is CRI-formatted; each complete entry goes to
@@ -495,15 +504,27 @@ impl<I: RuntimeIo> StreamServer<I> {
                     }
                     Some(Ok(_)) => continue,
                 },
+                code = &mut exit => {
+                    tracing::debug!(code, "attach container exited");
+                    break 'read;
+                }
             };
-            if let Some(bytes) = msg
-                && let Some(writer) = stdin.clone()
-                && let Some((_id, payload)) = unframe(&bytes, framed)
-            {
-                tracing::debug!(len = payload.len(), "attach stdin frame");
-                let mut writer = writer;
-                if let Err(e) = writer.write_all(payload).await {
-                    tracing::debug!(error = %e, "attach stdin write failed");
+            if let Some(bytes) = msg {
+                let Some((id, payload)) = unframe(&bytes, framed) else {
+                    continue;
+                };
+                if id == STREAM_CLOSE {
+                    // The client is done writing: closing stdin gives
+                    // the payload EOF, which ends the container and
+                    // with it this session.
+                    stdin = None;
+                    continue;
+                }
+                if let Some(writer) = stdin.as_mut() {
+                    tracing::debug!(len = payload.len(), "attach stdin frame");
+                    if let Err(e) = writer.write_all(payload).await {
+                        tracing::debug!(error = %e, "attach stdin write failed");
+                    }
                 }
                 continue;
             }
