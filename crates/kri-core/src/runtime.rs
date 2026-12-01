@@ -670,6 +670,9 @@ fn pause_namespaces(
         // hostname without a UTS namespace — the pause process owns a
         // new one (CRI has no UTS option; runtimes create it anyway).
         ("uts".to_owned(), Namespace::New),
+        // Mount isolation is unconditional: every process must own the
+        // mounts it was configured with, never the host's.
+        ("mount".to_owned(), Namespace::New),
     ];
     if modes.user == NsMode::New && !(uid.is_empty() && gid.is_empty()) {
         out.push(("user".to_owned(), Namespace::New));
@@ -700,6 +703,12 @@ fn container_namespaces(
         // The spec sets `hostname`; crun rejects a hostname without a
         // UTS namespace, so join the pause process's.
         ("uts".to_owned(), join(NsMode::Sandbox, "uts")),
+        // Mount isolation is unconditional: without its own mount
+        // namespace the container shares the host's filesystem —
+        // masked/readonly paths are ignored and `crun exec` runs host
+        // binaries (a host ping with cap_net_raw file caps fails execve
+        // with EPERM once NET_RAW is dropped).
+        ("mount".to_owned(), Namespace::New),
     ]
 }
 
@@ -2250,6 +2259,45 @@ mod namespace_law_tests {
         );
     }
 
+    /// Every process must own its mount table: without a mount
+    /// namespace the container runs on the host's filesystem, masked and
+    /// readonly paths are silently unenforced, and `crun exec` resolves
+    /// host binaries (a host ping carrying cap_net_raw file caps fails
+    /// execve with EPERM once NET_RAW is dropped from the bounding set).
+    #[test]
+    fn every_process_owns_a_mount_namespace() {
+        let sandbox = pause_namespaces(
+            SandboxModes {
+                network: NsMode::New,
+                ipc: NsMode::New,
+                pid: NsMode::New,
+                user: NsMode::Host,
+            },
+            &[],
+            &[],
+        );
+        assert_eq!(
+            sandbox.iter().find(|(k, _)| k == "mount"),
+            Some(&("mount".to_owned(), Namespace::New)),
+            "sandbox must own a new mount namespace"
+        );
+        let container = container_namespaces(
+            ContainerModes {
+                network: NsMode::Sandbox,
+                ipc: NsMode::Sandbox,
+                pid: NsMode::Sandbox,
+                user: NsMode::Host,
+            },
+            4242,
+            None,
+        );
+        assert_eq!(
+            container.iter().find(|(k, _)| k == "mount"),
+            Some(&("mount".to_owned(), Namespace::New)),
+            "container must own a new mount namespace, not join or share"
+        );
+    }
+
     /// Containers joining pod namespaces reference each namespace's own
     /// /proc/<pid>/ns/<kind> file — "ns" alone is a directory and setns
     /// rejects it with EINVAL.
@@ -2263,6 +2311,11 @@ mod namespace_law_tests {
         };
         let ns = container_namespaces(modes, 4242, None);
         for (kind, ns) in &ns {
+            // Mount is per-container; every other namespace joins the
+            // pause process's.
+            if kind == "mount" {
+                continue;
+            }
             let Namespace::Join(path) = ns else {
                 panic!("{kind} should join the pause's namespace");
             };
