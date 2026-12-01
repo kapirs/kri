@@ -22,13 +22,17 @@ use tokio_tungstenite::tungstenite::protocol::Message;
 use kri_core::io::{ExecHandle, RuntimeIo};
 use kri_core::{CriRuntime, StreamSession};
 
-/// The Kubernetes streaming protocols, highest preference first.
-const PROTOCOLS: [&str; 5] = [
+/// The Kubernetes streaming protocols, highest preference first. The
+/// port-forward names share the channel framing: each binary message
+/// carries the stream id as its first byte.
+const PROTOCOLS: [&str; 7] = [
     "v5.channel.k8s.io",
     "v4.channel.k8s.io",
     "v3.channel.k8s.io",
     "v2.channel.k8s.io",
     "v1.channel.k8s.io",
+    "v2.portforward.k8s.io",
+    "portforward.k8s.io",
 ];
 
 const STREAM_STDIN: u8 = 0;
@@ -115,11 +119,29 @@ where
     let mut key: Option<&[u8]> = None;
     let mut version_ok = false;
     let mut upgrade_ok = false;
+    let mut offered_protocols: Vec<&str> = Vec::new();
     for header in request.headers {
         match header.name.to_ascii_lowercase().as_str() {
             "sec-websocket-key" => key = Some(header.value),
             "sec-websocket-version" => version_ok = header.value == WS_VERSION.as_bytes(),
             "upgrade" => upgrade_ok = header.value.eq_ignore_ascii_case(b"websocket"),
+            "sec-websocket-protocol" => {
+                offered_protocols.extend(header.value.split(|b| *b == b',').map(|p| {
+                    // Header bytes are ASCII in practice; trim spaces.
+                    let mut slice = p;
+                    while let Some((first, rest)) = slice.split_first()
+                        && first.is_ascii_whitespace()
+                    {
+                        slice = rest;
+                    }
+                    while let Some((last, rest)) = slice.split_last()
+                        && last.is_ascii_whitespace()
+                    {
+                        slice = rest;
+                    }
+                    std::str::from_utf8(slice).unwrap_or_default()
+                }));
+            }
             _ => {}
         }
     }
@@ -134,9 +156,14 @@ where
         return Err(reject("Upgrade is not websocket"));
     }
     let path = request.path.unwrap_or_default();
-    let request = Request::builder()
-        .method(method)
-        .uri(path)
+    // The rebuilt request is what the negotiation callback sees: carry
+    // the offered subprotocols through, or the response never echoes
+    // one and the client rejects the upgrade.
+    let mut builder = Request::builder().method(method).uri(path);
+    for offered in &offered_protocols {
+        builder = builder.header("sec-websocket-protocol", *offered);
+    }
+    let request = builder
         .body(())
         .map_err(|e| anyhow::anyhow!("streaming request: {e}"))?;
     let response = HandshakeResponse::builder()

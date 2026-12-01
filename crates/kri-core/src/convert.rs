@@ -573,6 +573,28 @@ pub fn container(
         if m.container_path.is_empty() {
             return Err(invalid("mount container_path must not be empty"));
         }
+        // An image volume names an image instead of a host path and is
+        // per-feature read-only: a writable request is a configuration
+        // error, not a best effort.
+        let image = m.image.as_ref().map(|i| -> Result<crate::spec::ImageVolume, CriError> {
+            if !m.readonly {
+                return Err(invalid("image volume mounts must be read-only"));
+            }
+            Ok(crate::spec::ImageVolume {
+                reference: i.image.clone(),
+                user_specified: if i.user_specified_image.is_empty() {
+                    i.image.clone()
+                } else {
+                    i.user_specified_image.clone()
+                },
+                resolved_id: String::new(),
+            })
+        });
+        let image = match image {
+            Some(Err(e)) => return Err(e),
+            Some(Ok(image)) => Some(image),
+            None => None,
+        };
         mounts.push(Mount {
             host_path: m.host_path.clone(),
             container_path: m.container_path.clone(),
@@ -583,6 +605,7 @@ pub fn container(
                 cri::MountPropagation::PropagationBidirectional => Propagation::Bidirectional,
             },
             recursive_read_only: m.recursive_read_only,
+            image,
         });
     }
     // Device requests are served by bind-mounting the host device node.
@@ -603,6 +626,7 @@ pub fn container(
             readonly: !d.permissions.contains('r') || !d.permissions.contains('w'),
             propagation: Propagation::Private,
             recursive_read_only: false,
+            image: None,
         });
     }
     if !config.cdi_devices.is_empty() {
@@ -621,10 +645,7 @@ pub fn container(
         id: id.to_owned(),
         sandbox_id: sandbox.id.clone(),
         name,
-        attempt: config
-            .metadata
-            .as_ref()
-            .map_or(0, |m| m.attempt),
+        attempt: config.metadata.as_ref().map_or(0, |m| m.attempt),
         image_ref: config.image.as_ref().map_or_else(String::new, |i| {
             if i.user_specified_image.is_empty() {
                 i.image.clone()

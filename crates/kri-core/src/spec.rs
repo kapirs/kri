@@ -52,6 +52,24 @@ pub struct Mount {
     /// `true` makes the whole mount tree read-only.
     #[serde(default)]
     pub recursive_read_only: bool,
+    /// An image volume: the request names an image instead of a host
+    /// path, and the runtime binds the image's rootfs read-only.
+    #[serde(default)]
+    pub image: Option<ImageVolume>,
+}
+
+/// The image an image-volume mount shows, as the request named it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageVolume {
+    /// The reference to resolve (digest ref, tag, or id).
+    pub reference: String,
+    /// The user-visible name echoed back in status.
+    #[serde(default)]
+    pub user_specified: String,
+    /// The store id the reference resolved to, filled at container
+    /// creation; empty until then.
+    #[serde(default)]
+    pub resolved_id: String,
 }
 
 /// The protobuf default of `readonly_rootfs`: false. The kubelet sets

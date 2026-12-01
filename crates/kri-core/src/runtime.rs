@@ -1201,6 +1201,26 @@ impl<I: RuntimeIo> CriRuntime<I> {
             .seccomp
             .clone()
             .or_else(|| sandbox.spec.seccomp.clone());
+        // Image volumes bind the named image's rootfs read-only: the
+        // image must already be in the store (the kubelet pulls it).
+        for m in &mut spec.mounts {
+            let Some(volume) = m.image.as_mut() else {
+                continue;
+            };
+            let record = self
+                .io
+                .image_status(&volume.reference)
+                .await
+                .map_err(|e| io_err(&e, "image volume"))?
+                .ok_or_else(|| {
+                    CriError::not_found(format!(
+                        "image volume image {} not found; pull it first",
+                        volume.reference
+                    ))
+                })?;
+            m.host_path = record.rootfs.to_string_lossy().into_owned();
+            volume.resolved_id = record.id;
+        }
         // A Localhost seccomp profile names a file on the host: the
         // bundle needs its JSON text, not the path.
         if let Some(SeccompPolicy::Localhost { profile }) = spec.seccomp.as_mut()
@@ -1488,6 +1508,10 @@ impl<I: RuntimeIo> CriRuntime<I> {
                         }
                     },
                     recursive_read_only: m.recursive_read_only,
+                    image: m.image.as_ref().map(|v| cri::ImageSpec {
+                        image: v.user_specified.clone(),
+                        ..Default::default()
+                    }),
                     ..Default::default()
                 })
                 .collect(),
@@ -2132,7 +2156,10 @@ fn image_msg(record: &ImageRecord, spec: Option<cri::ImageSpec>) -> cri::Image {
     // "uid:gid") or a name; the numeric form maps to the uid field and
     // anything else to the username.
     let head = record.config.user.split(':').next().unwrap_or_default();
-    let uid = head.parse::<i64>().ok().map(|v| cri::Int64Value { value: v });
+    let uid = head
+        .parse::<i64>()
+        .ok()
+        .map(|v| cri::Int64Value { value: v });
     cri::Image {
         id: record.id.clone(),
         repo_tags: record.repo_tags.clone(),

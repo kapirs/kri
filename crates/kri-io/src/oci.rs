@@ -560,42 +560,6 @@ impl Oci {
                 "container {id} is not running"
             )));
         }
-        let mut argv: Vec<String> = vec![
-            self.crun.clone(),
-            "--root".to_owned(),
-            self.crun_root().to_string_lossy().into_owned(),
-            "exec".to_owned(),
-        ];
-        if process.tty {
-            argv.push("--tty".to_owned());
-        }
-        if let Some((uid, gid)) = process.user {
-            argv.push("--user".to_owned());
-            argv.push(format!("{uid}:{gid}"));
-        }
-        if let Some(cwd) = process.cwd.as_deref().filter(|c| !c.is_empty()) {
-            argv.push("--cwd".to_owned());
-            argv.push(cwd.to_owned());
-        }
-        for env in &process.env {
-            argv.push("--env".to_owned());
-            argv.push(env.clone());
-        }
-        argv.push(id.to_owned());
-        argv.extend(process.argv.iter().cloned());
-        let mut command = Command::new(argv.first().cloned().unwrap_or_default());
-        command.args(argv.iter().skip(1));
-        command.stdin(if process.stdin {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        });
-        command.stdout(Stdio::piped());
-        command.stderr(if process.tty {
-            Stdio::null()
-        } else {
-            Stdio::piped()
-        });
         // crun writes the exec'd process's pid here once it has forked:
         // a timeout must kill THAT process, not the crun exec front
         // end — the payload runs in its own process group inside the
@@ -607,8 +571,7 @@ impl Oci {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_nanos())
         ));
-        argv.push("--pid-file".to_owned());
-        argv.push(pid_file.to_string_lossy().into_owned());
+        let argv = exec_args(Path::new(&self.crun), &self.crun_root(), id, process, &pid_file);
         let mut command = Command::new(argv.first().cloned().unwrap_or_default());
         command.args(argv.iter().skip(1));
         command.stdin(if process.stdin {
@@ -738,6 +701,44 @@ impl Oci {
 /// The `crun kill` argv: subcommand first — crun only accepts its own
 /// flags (like `--all`) AFTER the subcommand; before it they fail with
 /// "unrecognized option" and the signal is never delivered.
+/// The `crun exec` argv. Options and their values must all precede the
+/// container id: crun takes everything after the id as the payload's
+/// argv, so a stray flag would be executed as part of the command.
+fn exec_args(
+    crun: &Path,
+    root: &Path,
+    id: &str,
+    process: &ExecProcess,
+    pid_file: &Path,
+) -> Vec<String> {
+    let mut argv: Vec<String> = vec![
+        crun.to_string_lossy().into_owned(),
+        "--root".to_owned(),
+        root.to_string_lossy().into_owned(),
+        "exec".to_owned(),
+    ];
+    if process.tty {
+        argv.push("--tty".to_owned());
+    }
+    if let Some((uid, gid)) = process.user {
+        argv.push("--user".to_owned());
+        argv.push(format!("{uid}:{gid}"));
+    }
+    if let Some(cwd) = process.cwd.as_deref().filter(|c| !c.is_empty()) {
+        argv.push("--cwd".to_owned());
+        argv.push(cwd.to_owned());
+    }
+    for env in &process.env {
+        argv.push("--env".to_owned());
+        argv.push(env.clone());
+    }
+    argv.push("--pid-file".to_owned());
+    argv.push(pid_file.to_string_lossy().into_owned());
+    argv.push(id.to_owned());
+    argv.extend(process.argv.iter().cloned());
+    argv
+}
+
 fn kill_args(id: &str, signal: i32, all: bool) -> Vec<String> {
     let mut args = vec!["kill".to_owned()];
     if all {
@@ -946,6 +947,33 @@ mod tests {
             ["kill", "--all", "pause-x", "9"]
         );
         assert_eq!(kill_args("ctr", 15, false), ["kill", "ctr", "15"]);
+    }
+
+    /// Every exec option — including `--pid-file <file>` — must sit
+    /// before the container id: crun treats everything after the id as
+    /// the payload's argv, and a stray flag turns `ls` into
+    /// `ls --pid-file ...` (exit 1 on every ExecSync).
+    #[test]
+    fn exec_flags_precede_the_container_id() {
+        let process = ExecProcess {
+            argv: vec!["ls".to_owned(), "-A".to_owned(), "/tmp".to_owned()],
+            env: vec!["PATH=/bin".to_owned()],
+            cwd: None,
+            user: None,
+            tty: false,
+            stdin: false,
+        };
+        let args = exec_args(
+            Path::new("/usr/bin/crun"),
+            Path::new("/var/lib/kri/crun"),
+            "ctr0",
+            &process,
+            Path::new("/tmp/kri-exec.pid"),
+        );
+        let id_pos = args.iter().position(|a| a == "ctr0").unwrap();
+        assert_eq!(args[id_pos + 1..], ["ls", "-A", "/tmp"]);
+        let pf = args.iter().position(|a| a == "--pid-file").unwrap();
+        assert!(pf < id_pos, "--pid-file must precede the container id");
     }
 
     /// The table contract: field order id, pid, status, bundle, created.

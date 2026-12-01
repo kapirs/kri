@@ -284,10 +284,11 @@ fn seccomp_profile(container: &Container, sandbox: &Sandbox) -> Result<Option<Va
     }
     match container.seccomp.as_ref().or(sandbox.seccomp.as_ref()) {
         None | Some(SeccompPolicy::Unconfined) => Ok(None),
-        Some(SeccompPolicy::Localhost { profile }) => Ok(Some(
-            serde_json::from_str(profile)
-                .map_err(|e| format!("seccomp profile is not valid JSON: {e}"))?,
-        )),
+        Some(SeccompPolicy::Localhost { profile }) => {
+            Ok(Some(serde_json::from_str(profile).map_err(|e| {
+                format!("seccomp profile is not valid JSON: {e}")
+            })?))
+        }
         Some(SeccompPolicy::RuntimeDefault) => Ok(Some(default_seccomp_profile())),
     }
 }

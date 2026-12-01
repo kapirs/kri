@@ -224,61 +224,11 @@ impl Net {
         if port.host_port == 0 || port.container_port == 0 {
             return false;
         }
-        let protocol = if port.udp { "udp" } else { "tcp" };
         let comment = format!("kri-{}", port.container_port);
         let mut ok = true;
-        for (table, extra) in [
-            (
-                "PREROUTING",
-                vec![
-                    ("-d".to_owned(), port.host_ip.to_string()),
-                    ("--dport".to_owned(), port.host_port.to_string()),
-                ],
-            ),
-            (
-                "OUTPUT",
-                vec![
-                    ("-d".to_owned(), port.host_ip.to_string()),
-                    ("--dport".to_owned(), port.host_port.to_string()),
-                ],
-            ),
-            (
-                "POSTROUTING",
-                vec![
-                    ("-d".to_owned(), pod_ip.to_string()),
-                    ("--dport".to_owned(), port.container_port.to_string()),
-                ],
-            ),
-        ] {
-            let mut words: Vec<String> = vec![
-                "-t".to_owned(),
-                "nat".to_owned(),
-                "-A".to_owned(),
-                table.to_owned(),
-                "-p".to_owned(),
-                protocol.to_owned(),
-            ];
-            for (flag, value) in extra {
-                words.push(flag);
-                words.push(value);
-            }
-            words.extend([
-                "-m".to_owned(),
-                "comment".to_owned(),
-                "--comment".to_owned(),
-                comment.clone(),
-                "-j".to_owned(),
-                if table == "POSTROUTING" {
-                    "MASQUERADE"
-                } else {
-                    "DNAT"
-                }
-                .to_owned(),
-            ]);
-            if table != "POSTROUTING" {
-                words.push("--to-destination".to_owned());
-                words.push(format!("{pod_ip}:{}", port.container_port));
-            }
+
+        for table in ["PREROUTING", "OUTPUT", "POSTROUTING"] {
+            let words = Self::dnat_words(table, pod_ip, port, &comment);
             let refs: Vec<&str> = words.iter().map(String::as_str).collect();
             if !self.run_ok(&self.iptables(&refs)).await {
                 ok = false;
@@ -287,7 +237,54 @@ impl Net {
         ok
     }
 
-    /// Detach a pod: delete its veth host end (the peer and its address
+    
+/// The `iptables -t nat` words for one table of a published host port.
+/// A host port published without a host IP matches every destination —
+/// including loopback, which critest and kubelet probes both use;
+/// an explicit `-d 0.0.0.0` would match no real packet.
+fn dnat_words(table: &str, pod_ip: Ipv4Addr, port: &PortMap, comment: &str) -> Vec<String> {
+    let protocol = if port.udp { "udp" } else { "tcp" };
+    let mut words: Vec<String> = vec![
+        "-t".to_owned(),
+        "nat".to_owned(),
+        "-A".to_owned(),
+        table.to_owned(),
+        "-p".to_owned(),
+        protocol.to_owned(),
+    ];
+    if table == "POSTROUTING" {
+        words.extend(["-d".to_owned(), pod_ip.to_string()]);
+    } else if port.host_ip != Ipv4Addr::UNSPECIFIED {
+        words.extend(["-d".to_owned(), port.host_ip.to_string()]);
+    }
+    words.extend([
+        "--dport".to_owned(),
+        (if table == "POSTROUTING" {
+            port.container_port
+        } else {
+            port.host_port
+        })
+        .to_string(),
+        "-m".to_owned(),
+        "comment".to_owned(),
+        "--comment".to_owned(),
+        comment.to_owned(),
+        "-j".to_owned(),
+        (if table == "POSTROUTING" {
+            "MASQUERADE"
+        } else {
+            "DNAT"
+        })
+        .to_owned(),
+    ]);
+    if table != "POSTROUTING" {
+        words.push("--to-destination".to_owned());
+        words.push(format!("{pod_ip}:{}", port.container_port));
+    }
+    words
+}
+
+/// Detach a pod: delete its veth host end (the peer and its address
     /// go with it) and its NAT rules.
     pub async fn teardown(&self, sandbox_id: &str) {
         let (host, _) = veth_names(sandbox_id);
@@ -398,4 +395,65 @@ pub fn iface_bytes(netns_pid: u32, iface: &str) -> Option<(u64, u64, u64, u64)> 
         ));
     }
     None
+}
+
+#[cfg(test)]
+mod dnat_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+    use super::*;
+
+    fn port(host_ip: Ipv4Addr) -> PortMap {
+        PortMap {
+            host_ip,
+            host_port: 12000,
+            container_port: 80,
+            udp: false,
+        }
+    }
+
+    /// A host port published without a host IP matches every local
+    /// address: the PREROUTING/OUTPUT rules carry no `-d` match, so
+    /// loopback probes (127.0.0.1) reach the pod. An explicit host IP
+    /// keeps its match.
+    #[test]
+    fn unspecified_host_ip_omits_the_destination_match() {
+        let pod_ip = Ipv4Addr::new(10, 0, 0, 7);
+        for table in ["PREROUTING", "OUTPUT"] {
+            let words = Net::dnat_words(table, pod_ip, &port(Ipv4Addr::UNSPECIFIED), "c");
+            assert!(
+                !words.windows(2).any(|w| w.first() == Some(&"-d".to_owned())),
+                "{table} must not constrain the destination: {words:?}"
+            );
+            assert!(words.contains(&"--to-destination".to_owned()));
+            assert!(words.contains(&"10.0.0.7:80".to_owned()));
+        }
+        let words = Net::dnat_words(
+            "PREROUTING",
+            pod_ip,
+            &port(Ipv4Addr::LOCALHOST),
+            "c",
+        );
+        assert!(words
+            .windows(2)
+            .any(|w| w.first() == Some(&"-d".to_owned()) && w.get(1) == Some(&"127.0.0.1".to_owned())));
+    }
+
+    /// The POSTROUTING rule masquerades only traffic to this pod's
+    /// container port, never the host-side half.
+    #[test]
+    fn postrouting_masquerades_the_pod_side() {
+        let words = Net::dnat_words(
+            "POSTROUTING",
+            Ipv4Addr::new(10, 0, 0, 7),
+            &port(Ipv4Addr::UNSPECIFIED),
+            "c",
+        );
+        assert!(words
+            .windows(2)
+            .any(|w| w.first() == Some(&"-d".to_owned()) && w.get(1) == Some(&"10.0.0.7".to_owned())));
+        assert!(words.contains(&"--dport".to_owned()) && words.contains(&"80".to_owned()));
+        assert!(words.contains(&"MASQUERADE".to_owned()));
+        assert!(!words.contains(&"--to-destination".to_owned()));
+    }
 }
