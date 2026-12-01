@@ -213,6 +213,34 @@ fn negotiate(request: &Request, mut response: HandshakeResponse) -> HandshakeRes
     response
 }
 
+/// Answer the client's liveness probe: the k8s websocket streamer sends
+/// pings on a timer and drops the connection if a pong never comes, and
+/// tungstenite only queues the pong — without an explicit send it never
+/// leaves while the stream is idle.
+async fn reply_ping(
+    ws: &mut tokio_tungstenite::WebSocketStream<impl AsyncRead + AsyncWrite + Unpin>,
+    payload: &[u8],
+) {
+    let _ = ws.send(Message::Pong(payload.to_vec())).await;
+}
+
+/// End the stream with a proper close frame. The code MUST be 1000
+/// explicitly: a status-less close frame is reported by the client as
+/// 1005, and the Kubernetes streamer only maps 1000 (normal closure) to
+/// end-of-stream — anything else, including 1005, is treated as an
+/// aborted connection and the collected output is discarded.
+async fn close_clean(
+    ws: &mut tokio_tungstenite::WebSocketStream<impl AsyncRead + AsyncWrite + Unpin>,
+) {
+    let close = tokio_tungstenite::tungstenite::protocol::CloseFrame {
+        code: tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Normal,
+        reason: std::borrow::Cow::Borrowed(""),
+    };
+    if let Err(e) = ws.send(Message::Close(Some(close))).await {
+        tracing::debug!(error = %e, "streaming close frame failed to send");
+    }
+}
+
 fn frame(id: u8, data: &[u8], framed: bool) -> Message {
     if framed {
         let mut out = Vec::with_capacity(data.len() + 1);
@@ -297,6 +325,7 @@ impl<I: RuntimeIo> StreamServer<I> {
             }
         };
         let ws = accept_upgrade(tcp, callback).await?;
+        tracing::debug!("handshake complete");
         let (chosen, path) = std::mem::take(
             &mut *captured
                 .lock()
@@ -329,6 +358,7 @@ impl<I: RuntimeIo> StreamServer<I> {
             tracing::warn!(%token, "exec token unknown or consumed");
             return Ok(());
         };
+        tracing::debug!(%token, "exec session taken");
         let framed = chosen.framed();
         let ExecHandle {
             pid: _,
@@ -374,11 +404,14 @@ impl<I: RuntimeIo> StreamServer<I> {
         let stdout_task = pump(stdout, STREAM_STDOUT, out_tx.clone());
         let stderr_task = (!tty).then(|| pump(stderr, STREAM_STDERR, out_tx.clone()));
         drop(out_tx);
+        tracing::debug!(%token, "exec pumps running");
+        let mut why = "out closed";
         loop {
             let msg = tokio::select! {
                 out = out_rx.recv() => match out {
                     Some((id, data)) => {
                         if ws.send(frame(id, &data, framed)).await.is_err() {
+                            why = "send failed";
                             break;
                         }
                         continue;
@@ -387,7 +420,14 @@ impl<I: RuntimeIo> StreamServer<I> {
                 },
                 frame = ws.next() => match frame {
                     Some(Ok(Message::Binary(bytes))) => bytes,
-                    Some(Ok(Message::Close(_)) | Err(_)) | None => break,
+                    Some(Ok(Message::Close(_)) | Err(_)) | None => {
+                        why = "client closed";
+                        break;
+                    }
+                    Some(Ok(Message::Ping(payload))) => {
+                        reply_ping(&mut ws, &payload).await;
+                        continue;
+                    }
                     Some(Ok(_)) => continue,
                 },
             };
@@ -403,6 +443,8 @@ impl<I: RuntimeIo> StreamServer<I> {
                 _ => {}
             }
         }
+        close_clean(&mut ws).await;
+        tracing::debug!(why, token, "exec stream ended");
         // The exec process dies with its client: nothing can read its
         // streams once the WebSocket is gone.
         let _ = signal(9);
@@ -446,6 +488,10 @@ impl<I: RuntimeIo> StreamServer<I> {
                 frame = ws.next() => match frame {
                     None | Some(Ok(Message::Close(_)) | Err(_)) => break 'read,
                     Some(Ok(Message::Binary(bytes))) => (Err(std::io::ErrorKind::WouldBlock.into()), Some(bytes)),
+                    Some(Ok(Message::Ping(payload))) => {
+                        reply_ping(&mut ws, &payload).await;
+                        continue;
+                    }
                     Some(Ok(_)) => continue,
                 },
             };
@@ -472,6 +518,7 @@ impl<I: RuntimeIo> StreamServer<I> {
                 }
             }
         }
+        close_clean(&mut ws).await;
         Ok(())
     }
 
@@ -502,6 +549,10 @@ impl<I: RuntimeIo> StreamServer<I> {
                 frame = ws.next() => match frame {
                     Some(Ok(Message::Binary(bytes))) => bytes,
                     Some(Ok(Message::Close(_)) | Err(_)) | None => break,
+                    Some(Ok(Message::Ping(payload))) => {
+                        reply_ping(&mut ws, &payload).await;
+                        continue;
+                    }
                     Some(Ok(_)) => continue,
                 },
             };
@@ -559,6 +610,7 @@ impl<I: RuntimeIo> StreamServer<I> {
                 writers.remove(&id);
             }
         }
+        close_clean(&mut ws).await;
         self.rt.drop_port_forward(token);
         Ok(())
     }

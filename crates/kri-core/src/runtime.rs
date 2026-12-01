@@ -1680,6 +1680,10 @@ impl<I: RuntimeIo> CriRuntime<I> {
             .oci_exec(id, &process)
             .await
             .map_err(|e| io_err(&e, "exec"))?;
+        // The output streams EOF only when the exec process exits, so
+        // the timeout must cover collecting as well as waiting — a
+        // timeout around the exit wait alone never fires while output
+        // is still being collected.
         let collect = |stream: ByteStream| async move {
             let mut buf = Vec::new();
             let take = stream.take((EXEC_OUTPUT_CAP + 1) as u64);
@@ -1687,21 +1691,27 @@ impl<I: RuntimeIo> CriRuntime<I> {
             let _ = take.read_to_end(&mut buf).await;
             buf
         };
-        let (out, err) = tokio::join!(collect(handle.stdout), collect(handle.stderr));
-        let wait = async { handle.exit.await.map_err(|e| io_err(&e, "exec exit")) };
-        let exit_code = match u64::try_from(request.timeout).ok().filter(|&t| t > 0) {
-            Some(secs) => {
-                if let Ok(Ok(code)) = tokio::time::timeout(Duration::from_secs(secs), wait).await {
-                    code
-                } else {
-                    let _ = (handle.signal)(9);
-                    return Err(CriError::deadline_exceeded(format!(
-                        "exec timeout of {}s exceeded; process killed",
-                        request.timeout
-                    )));
-                }
+        let exit = handle.exit;
+        let run = async {
+            let (out, err) = tokio::join!(collect(handle.stdout), collect(handle.stderr));
+            exit.await
+                .map_err(|e| io_err(&e, "exec exit"))
+                .map(|code| (out, err, code))
+        };
+        let timeout = u64::try_from(request.timeout).ok().filter(|&t| t > 0);
+        let (out, err, exit_code) = if let Some(secs) = timeout {
+            let secs = Duration::from_secs(secs);
+            if let Ok(result) = tokio::time::timeout(secs, run).await {
+                result?
+            } else {
+                let _ = (handle.signal)(9);
+                return Err(CriError::deadline_exceeded(format!(
+                    "exec timeout of {}s exceeded; process killed",
+                    request.timeout
+                )));
             }
-            None => wait.await?,
+        } else {
+            run.await?
         };
         Ok(cri::ExecSyncResponse {
             stdout: out,

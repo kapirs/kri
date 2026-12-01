@@ -576,20 +576,23 @@ pub fn container(
         // An image volume names an image instead of a host path and is
         // per-feature read-only: a writable request is a configuration
         // error, not a best effort.
-        let image = m.image.as_ref().map(|i| -> Result<crate::spec::ImageVolume, CriError> {
-            if !m.readonly {
-                return Err(invalid("image volume mounts must be read-only"));
-            }
-            Ok(crate::spec::ImageVolume {
-                reference: i.image.clone(),
-                user_specified: if i.user_specified_image.is_empty() {
-                    i.image.clone()
-                } else {
-                    i.user_specified_image.clone()
-                },
-                resolved_id: String::new(),
-            })
-        });
+        let image = m
+            .image
+            .as_ref()
+            .map(|i| -> Result<crate::spec::ImageVolume, CriError> {
+                if !m.readonly {
+                    return Err(invalid("image volume mounts must be read-only"));
+                }
+                Ok(crate::spec::ImageVolume {
+                    reference: i.image.clone(),
+                    user_specified: if i.user_specified_image.is_empty() {
+                        i.image.clone()
+                    } else {
+                        i.user_specified_image.clone()
+                    },
+                    resolved_id: String::new(),
+                })
+            });
         let image = match image {
             Some(Err(e)) => return Err(e),
             Some(Ok(image)) => Some(image),

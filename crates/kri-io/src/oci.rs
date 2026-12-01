@@ -571,7 +571,13 @@ impl Oci {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_nanos())
         ));
-        let argv = exec_args(Path::new(&self.crun), &self.crun_root(), id, process, &pid_file);
+        let argv = exec_args(
+            Path::new(&self.crun),
+            &self.crun_root(),
+            id,
+            process,
+            &pid_file,
+        );
         let mut command = Command::new(argv.first().cloned().unwrap_or_default());
         command.args(argv.iter().skip(1));
         command.stdin(if process.stdin {

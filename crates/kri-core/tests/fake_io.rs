@@ -63,6 +63,9 @@ struct Fake {
     calls: Mutex<Calls>,
     /// Operation name -> error to return on the next call to it.
     fail_next: Mutex<BTreeMap<&'static str, IoError>>,
+    /// When set, `oci_exec` returns an exec that produces no output and
+    /// never exits until signaled.
+    hang_exec: Mutex<bool>,
 }
 
 /// A `RuntimeIo` that keeps all state in memory and records every call.
@@ -99,6 +102,11 @@ impl FakeIo {
             .lock()
             .unwrap()
             .insert(record.id.clone(), record);
+    }
+
+    /// Make subsequent execs silent and unexiting until signaled.
+    pub fn hang_exec(&self, on: bool) {
+        *self.inner.hang_exec.lock().unwrap() = on;
     }
 
     fn calls(&self) -> std::sync::MutexGuard<'_, Calls> {
@@ -276,28 +284,66 @@ impl RuntimeIo for FakeIo {
         let _ = pid;
         let _ = process;
         let (in_tx, _): (DuplexStream, DuplexStream) = duplex(64);
-        // tokio's simplex yields the read half first.
-        let (mut out_tx, out_rx) = duplex(64);
-        let (mut err_tx, err_rx) = duplex(64);
-        out_tx.write_all(b"out\n").await.map_err(|e| err_map(&e))?;
-        err_tx.write_all(b"err\n").await.map_err(|e| err_map(&e))?;
-        drop(out_tx);
-        drop(err_tx);
-        let (exit_tx, exit_rx) = tokio::sync::oneshot::channel();
-        let _ = exit_tx.send(0);
-        Ok(ExecHandle {
-            pid,
-            stdin: Some(StdinWriter::new(Box::new(in_tx))),
-            stdout: Box::pin(out_rx),
-            stderr: Box::pin(err_rx),
-            signal: Arc::new(|_| Ok(())),
-            resize: Arc::new(|_, _| Ok(())),
-            exit: Box::pin(async move {
-                exit_rx
-                    .await
-                    .map_err(|_| IoError::Failed("exit gone".to_owned()))
-            }),
-        })
+        if *self.inner.hang_exec.lock().unwrap() {
+            // A silent exec whose streams stay open until it is killed:
+            // the write halves live as long as the exit signal does not
+            // resolve (or the holder task is dropped with the handle).
+            let (mut out_tx, out_rx) = duplex(64);
+            let (mut err_tx, err_rx) = duplex(64);
+            out_tx.write_all(b"partial\n").await.ok();
+            // The write halves die when the guard task wakes: the only
+            // thing that wakes it is the signal.
+            let killed = Arc::new(tokio::sync::Notify::new());
+            let guard = killed.clone();
+            tokio::spawn(async move {
+                guard.notified().await;
+            });
+            let io = self.clone();
+            Ok(ExecHandle {
+                pid,
+                stdin: Some(StdinWriter::new(Box::new(in_tx))),
+                stdout: Box::pin(out_rx),
+                stderr: Box::pin(err_rx),
+                signal: {
+                    let io = io.clone();
+                    let killed = killed.clone();
+                    Arc::new(move |sig| {
+                        io.calls().kills.push(("exec".to_owned(), sig, false));
+                        killed.notify_one();
+                        Ok(())
+                    })
+                },
+                resize: Arc::new(|_, _| Ok(())),
+                exit: Box::pin(async {
+                    // Only the signal resolves this; the process never
+                    // exits on its own.
+                    std::future::pending::<Result<i32, IoError>>().await
+                }),
+            })
+        } else {
+            // tokio's simplex yields the read half first.
+            let (mut out_tx, out_rx) = duplex(64);
+            let (mut err_tx, err_rx) = duplex(64);
+            out_tx.write_all(b"out\n").await.map_err(|e| err_map(&e))?;
+            err_tx.write_all(b"err\n").await.map_err(|e| err_map(&e))?;
+            drop(out_tx);
+            drop(err_tx);
+            let (exit_tx, exit_rx) = tokio::sync::oneshot::channel();
+            let _ = exit_tx.send(0);
+            Ok(ExecHandle {
+                pid,
+                stdin: Some(StdinWriter::new(Box::new(in_tx))),
+                stdout: Box::pin(out_rx),
+                stderr: Box::pin(err_rx),
+                signal: Arc::new(|_| Ok(())),
+                resize: Arc::new(|_, _| Ok(())),
+                exit: Box::pin(async move {
+                    exit_rx
+                        .await
+                        .map_err(|_| IoError::Failed("exit gone".to_owned()))
+                }),
+            })
+        }
     }
 
     async fn oci_resize(&self, _id: &str, _cols: u16, _rows: u16) -> Result<(), IoError> {
@@ -1294,6 +1340,40 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code, kri_core::Code::FailedPrecondition);
         let _ = cid;
+    }
+
+    /// Requirement: the ExecSync timeout bounds the whole call, not just
+    /// the exit wait — output streams only EOF when the process exits,
+    /// so a timeout checked after collection never fires and the call
+    /// hangs until the client gives up. A silent exec that never exits
+    /// must return DeadlineExceeded once the timeout passes, and the
+    /// runtime must have signaled the exec process dead.
+    #[tokio::test]
+    async fn exec_sync_timeout_bounds_a_silent_exec() {
+        let io = FakeIo::new();
+        io.add_image(image_record("registry.test/app:1"));
+        let rt = runtime(&io);
+        let sid = start_pod(&rt, "web").await;
+        let cid = start_container(&rt, &sid).await;
+        io.hang_exec(true);
+        let err = rt
+            .exec_sync(&v1::ExecSyncRequest {
+                container_id: cid.clone(),
+                cmd: vec!["sleep".to_owned(), "4321".to_owned()],
+                timeout: 1,
+            })
+            .await
+            .expect_err("a silent exec must time out");
+        assert_eq!(err.code, kri_core::Code::DeadlineExceeded);
+        // The exec process was signaled with SIGKILL, not left running.
+        assert!(
+            io.calls()
+                .kills
+                .iter()
+                .any(|(target, sig, _)| target == "exec" && *sig == 9),
+            "the timed-out exec must be killed: {:?}",
+            io.calls().kills
+        );
     }
 
     /// Requirement: Exec, Attach and PortForward return streaming URLs
