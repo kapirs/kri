@@ -499,6 +499,7 @@ impl<I: RuntimeIo> StreamServer<I> {
                 && let Some(writer) = stdin.clone()
                 && let Some((_id, payload)) = unframe(&bytes, framed)
             {
+                tracing::debug!(len = payload.len(), "attach stdin frame");
                 let mut writer = writer;
                 let _ = writer.write_all(payload).await;
                 continue;
@@ -511,6 +512,7 @@ impl<I: RuntimeIo> StreamServer<I> {
             }
             let (entries, used) = kri_core::logs::parse(&pending);
             pending.drain(..used);
+            tracing::debug!(entries = entries.len(), "attach log chunk");
             for entry in entries {
                 let id = stream_id(entry.stream);
                 if ws.send(frame(id, &entry.message, framed)).await.is_err() {
