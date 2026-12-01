@@ -48,3 +48,11 @@ The acceptance gate is upstream `critest` v1.37.0 run directly against
 the CRI socket, without a Kubernetes cluster. Baseline on qreta-dev
 (2026-11-30, the pre-restructure runtime): 5 passed, 44 failed of 142
 specs. The restructured runtime replaces that number.
+
+Exec, attach and port-forward ride the CRI websocket streaming protocol
+(`--websocket-exec --websocket-attach --websocket-portforward`); SPDY is
+not implemented — upstream Kubernetes removes it in 1.38, and the two
+portforward specs that need SPDY-over-websocket stay failing by design.
+
+Resource footprint on qreta-dev, steady state: kri ~15 MB RSS vs
+CRI-O ~51 MB and containerd ~27 MB.
