@@ -245,17 +245,13 @@ impl Oci {
             // A payload that exits within one poll interval unregisters
             // itself: `crun run` removes the state file at exit, so the
             // registry can report NotFound forever. The run child's own
-            // clean exit is then the only evidence the start happened —
-            // a CRI start of an already-Exited container, pid 0.
+            // exit is then the only evidence the start happened — a CRI
+            // start of an already-Exited container, pid 0. The child's
+            // exit code is the payload's (crun run propagates it), so a
+            // nonzero exit is still a successful start.
             if let Ok(Some(status)) = child.try_wait() {
-                let code = status.code().unwrap_or(-1);
-                if code == 0 {
-                    exited = Some(0);
-                    break;
-                }
-                return Err(self
-                    .start_error(id, IoError::Failed(format!("crun run exited with {code}")))
-                    .await);
+                exited = Some(status.code().unwrap_or(-1));
+                break;
             }
             match self.crun_state(id).await {
                 Ok(state) if state.status == OciStatus::Running && state.pid > 0 => {
@@ -274,7 +270,7 @@ impl Oci {
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        if pid == 0 {
+        if pid == 0 && exited.is_none() {
             let _ = child.start_kill();
             return Err(IoError::Failed(format!(
                 "container {id} did not report a pid"
