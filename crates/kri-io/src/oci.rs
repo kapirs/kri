@@ -16,6 +16,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
+use tokio::fs::File as AsyncFile;
 use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _, AsyncWriteExt as _, duplex};
 use tokio::process::{Child, Command};
 use tokio::sync::{Mutex, oneshot};
@@ -23,6 +24,7 @@ use tokio::sync::{Mutex, oneshot};
 use kri_core::io::{
     ByteStream, ExecHandle, ExecProcess, IoError, OciState, OciStatus, RunHandle, StdinWriter,
 };
+use kri_core::logs::Stream;
 
 fn context(e: &std::io::Error, what: &str) -> IoError {
     IoError::Failed(format!("{what}: {e}"))
@@ -183,26 +185,14 @@ impl Oci {
         }
         command.arg(id);
         command.stdin(if stdin { Stdio::piped() } else { Stdio::null() });
+        let mut log_path: Option<&Path> = None;
         if let Some(path) = log {
-            // One file, two fds: stdout and stderr append to the log.
-            let file = tokio::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)
-                .await
-                .map_err(|e| context(&e, "open container log"))?
-                .into_std()
-                .await;
-            let file2 = tokio::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)
-                .await
-                .map_err(|e| context(&e, "open container log"))?
-                .into_std()
-                .await;
-            command.stdout(Stdio::from(file));
-            command.stderr(Stdio::from(file2));
+            // The streams are pumped into the log as CRI records
+            // ("<ts> <stream> F <line>"); the raw fd redirect cannot add
+            // the per-line headers the CRI log readers require.
+            command.stdout(Stdio::piped());
+            command.stderr(Stdio::piped());
+            log_path = Some(path);
         } else {
             // No container log: stderr still must not vanish. A failed
             // start is diagnosed from crun's own message (the rollback
@@ -229,6 +219,28 @@ impl Oci {
         let mut child = command.spawn().map_err(|e| context(&e, "spawn crun run"))?;
         let stdin_writer: Option<StdinWriter> =
             child.stdin.take().map(|s| StdinWriter::new(Box::new(s)));
+        if let Some(path) = log_path {
+            let stdout = child.stdout.take();
+            let stderr = child.stderr.take();
+            if let Some(out) = stdout {
+                let file = tokio::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)
+                    .await
+                    .map_err(|e| context(&e, "open container log"))?;
+                tokio::spawn(pump_cri_log(out, file, Stream::Stdout));
+            }
+            if let Some(err) = stderr {
+                let file = tokio::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)
+                    .await
+                    .map_err(|e| context(&e, "open container log"))?;
+                tokio::spawn(pump_cri_log(err, file, Stream::Stderr));
+            }
+        }
         // The init PID appears once crun has forked the payload. A
         // NotFound in the first polls just means crun has not written
         // its state file yet — retry, and only give up when the polls
@@ -786,6 +798,81 @@ pub fn parse_crun_state(out: &str, id: &str) -> Result<OciState, IoError> {
     })
 }
 
+/// One CRI log line: `<RFC3339 UTC> <stream> F <data>`. `jiff` renders
+/// the timestamp; RFC3339Nano parsers (kubelet, cri-tools) accept it.
+fn cri_record(stream: Stream, line: &[u8]) -> Vec<u8> {
+    let stamp = jiff::Timestamp::from(jiff::Zoned::now()).to_string();
+    let mut out = Vec::with_capacity(line.len() + 64);
+    out.extend_from_slice(stamp.as_bytes());
+    out.push(b' ');
+    out.extend_from_slice(stream.tag().as_bytes());
+    out.extend_from_slice(b" F ");
+    out.extend_from_slice(line);
+    if line.last() != Some(&b'\n') {
+        out.push(b'\n');
+    }
+    out
+}
+
+/// Line buffering between a container stream and its CRI log: complete
+/// lines are released as they arrive, and a trailing partial line is
+/// flushed when the stream ends.
+#[derive(Default)]
+struct CriFramer {
+    buf: Vec<u8>,
+}
+
+impl CriFramer {
+    fn push(&mut self, chunk: &[u8]) -> Vec<Vec<u8>> {
+        let mut lines = Vec::new();
+        self.buf.extend_from_slice(chunk);
+        while let Some(pos) = self.buf.iter().position(|b| *b == b'\n') {
+            let line: Vec<u8> = self.buf.drain(..=pos).collect();
+            lines.push(line);
+        }
+        lines
+    }
+
+    /// What is left when the stream ends; `None` when everything was
+    /// already line-terminated.
+    fn finish(&mut self) -> Option<Vec<u8>> {
+        if self.buf.is_empty() {
+            None
+        } else {
+            Some(std::mem::take(&mut self.buf))
+        }
+    }
+}
+
+/// Copy one container stream into the shared log file as CRI records.
+/// Failing pumps must not kill the container: the log just misses data.
+async fn pump_cri_log<R: tokio::io::AsyncRead + Unpin>(
+    mut reader: R,
+    mut file: AsyncFile,
+    stream: Stream,
+) {
+    let mut framer = CriFramer::default();
+    let mut buf = vec![0_u8; 8192];
+    loop {
+        match reader.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                for line in framer.push(buf.get(..n).unwrap_or_default()) {
+                    let record = cri_record(stream, &line);
+                    if file.write_all(&record).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+    if let Some(rest) = framer.finish() {
+        let record = cri_record(stream, &rest);
+        let _ = file.write_all(&record).await;
+    }
+    let _ = file.flush().await;
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(
@@ -860,4 +947,30 @@ mod tests {
     fn state_table_no_data_line_is_error() {
         assert!(parse_crun_state("ID PID STATUS BUNDLE CREATED\n", "x").is_err());
     }
+}
+/// Requirement: container logs are CRI records — every complete
+/// line carries `<ts> <stream> F`, chunk boundaries never split a
+/// record, and a trailing partial line is flushed once at EOF
+/// (kubelet and cri-tools parse this format; a raw fd redirect
+/// breaks every log-verification test).
+#[test]
+fn cri_log_lines_are_framed_across_chunks() {
+    let mut framer = CriFramer::default();
+    assert!(framer.push(b"hello").is_empty());
+    let lines = framer.push(b" world\nsec");
+    assert_eq!(lines, vec![b"hello world\n".to_vec()]);
+    assert!(framer.push(b"ond\n").is_empty());
+    let rest = framer.finish();
+    assert_eq!(rest, Some(b"third".to_vec()));
+    assert_eq!(framer.finish(), None);
+}
+
+#[test]
+fn cri_record_has_header_and_newline() {
+    let record = String::from_utf8(cri_record(Stream::Stdout, b"hi")).unwrap();
+    let (stamp, rest) = record.split_once(' ').unwrap();
+    assert!(stamp.contains('T') && stamp.ends_with('Z'), "{stamp}");
+    assert_eq!(rest, "stdout F hi\n");
+    let record = String::from_utf8(cri_record(Stream::Stderr, b"oops\n")).unwrap();
+    assert!(record.ends_with("stderr F oops\n"), "{record}");
 }

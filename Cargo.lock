@@ -780,12 +780,17 @@ name = "kri"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "futures-util",
+ "http",
+ "httparse",
  "hyper-util",
+ "jiff",
  "k8s-cri",
  "kri-core",
  "kri-io",
  "serde_json",
+ "sha1",
  "tempfile",
  "tokio",
  "tokio-stream",
@@ -816,6 +821,7 @@ name = "kri-io"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "jiff",
  "kri-core",
  "kri-store",
  "libc",

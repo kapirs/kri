@@ -20,6 +20,7 @@ httparse = "1"
 http = "1"
 sha1 = "0.10"
 base64 = "0.22"
+jiff = "0.2"
 sha2 = "0.10"
 tempfile = "3"
 
@@ -79,6 +80,7 @@ server = [
 [dependencies]
 kri-core = { path = "crates/kri-core" }
 kri-io = { path = "crates/kri-io", optional = true }
+jiff = { workspace = true }
 tokio.workspace = true
 anyhow.workspace = true
 tracing.workspace = true

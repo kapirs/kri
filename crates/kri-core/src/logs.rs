@@ -30,7 +30,9 @@ pub enum Stream {
 }
 
 impl Stream {
-    fn tag(self) -> &'static str {
+    /// The CRI record stream word: `stdout` or `stderr`.
+    #[must_use]
+    pub fn tag(self) -> &'static str {
         match self {
             Self::Stdout => "stdout",
             Self::Stderr => "stderr",

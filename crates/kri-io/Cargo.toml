@@ -6,6 +6,7 @@ license.workspace = true
 description = "The real RuntimeIo: crun processes, pod networking, overlay rootfs and cgroups on Linux"
 
 [dependencies]
+jiff.workspace = true
 kri-core = { path = "../kri-core" }
 kri-store = { path = "../kri-store" }
 async-trait.workspace = true
