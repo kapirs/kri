@@ -234,7 +234,9 @@ impl Oci {
         // its state file yet — retry, and only give up when the polls
         // run out (the child's own stderr explains a real failure).
         let mut pid = 0;
-        for _ in 0..30 {
+        // 10s of 100ms polls: many sandboxes start at once on small
+        // machines, and a slow start is far more common than a hang.
+        for _ in 0..100 {
             match self.crun_state(id).await {
                 Ok(state) if state.status == OciStatus::Running && state.pid > 0 => {
                     pid = state.pid;
