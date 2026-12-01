@@ -514,10 +514,13 @@ impl<I: RuntimeIo> StreamServer<I> {
                     continue;
                 };
                 if id == STREAM_CLOSE {
-                    // The client is done writing: closing stdin gives
-                    // the payload EOF, which ends the container and
-                    // with it this session.
-                    stdin = None;
+                    // The client is done writing: closing the pipe
+                    // gives the payload EOF, which ends the container
+                    // and with it this session. Dropping the clone is
+                    // not enough — the registry holds another.
+                    if let Some(writer) = stdin.take() {
+                        writer.close();
+                    }
                     continue;
                 }
                 if let Some(writer) = stdin.as_mut() {

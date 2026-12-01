@@ -71,15 +71,34 @@ impl std::error::Error for IoError {}
 
 /// The write half of a container's or an exec process's stdin.
 ///
-/// Clonable: every clone writes into the same pipe, and dropping the
-/// last clone delivers EOF.
+/// Clonable: every clone writes into the same pipe. The payload sees
+/// EOF only when the writer is [`StdinWriter::close`]d — dropping a
+/// clone is not enough, because the registry keeps its own clone for
+/// the lifetime of the container.
 #[derive(Clone)]
-pub struct StdinWriter(Arc<Mutex<Box<dyn AsyncWrite + Send + Unpin>>>);
+pub struct StdinWriter(Arc<Mutex<Option<Box<dyn AsyncWrite + Send + Unpin>>>>);
 
 impl StdinWriter {
     #[must_use]
     pub fn new(writer: Box<dyn AsyncWrite + Send + Unpin>) -> Self {
-        Self(Arc::new(Mutex::new(writer)))
+        Self(Arc::new(Mutex::new(Some(writer))))
+    }
+
+    /// Close the underlying pipe: the payload reads EOF and later
+    /// writes fail. Dropping a clone must NOT do this.
+    pub fn close(&self) {
+        // Taking the writer out drops the only remaining handle — the
+        // fd closes even though other clones of this StdinWriter live
+        // on holding `None`.
+        let mut guard = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = None;
+    }
+
+    fn closed() -> std::io::Error {
+        std::io::Error::new(std::io::ErrorKind::BrokenPipe, "stdin closed")
     }
 }
 
@@ -93,7 +112,10 @@ impl AsyncWrite for StdinWriter {
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Pin::new(&mut **guard).poll_write(cx, buf)
+        match guard.as_mut() {
+            Some(writer) => Pin::new(writer).poll_write(cx, buf),
+            None => Poll::Ready(Err(Self::closed())),
+        }
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
@@ -101,7 +123,10 @@ impl AsyncWrite for StdinWriter {
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Pin::new(&mut **guard).poll_flush(cx)
+        match guard.as_mut() {
+            Some(writer) => Pin::new(writer).poll_flush(cx),
+            None => Poll::Ready(Ok(())),
+        }
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
@@ -109,7 +134,10 @@ impl AsyncWrite for StdinWriter {
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Pin::new(&mut **guard).poll_shutdown(cx)
+        match guard.as_mut() {
+            Some(writer) => Pin::new(writer).poll_shutdown(cx),
+            None => Poll::Ready(Ok(())),
+        }
     }
 }
 
