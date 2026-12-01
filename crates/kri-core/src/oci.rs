@@ -144,7 +144,7 @@ fn generated_mounts(bundle: &Path) -> Result<Vec<Value>, String> {
 }
 
 /// The filesystems every container has, independent of its image.
-fn base_mounts() -> Vec<Value> {
+fn base_mounts(read_only_rootfs: bool) -> Vec<Value> {
     vec![
         json!({
             "destination": "/dev",
@@ -176,11 +176,19 @@ fn base_mounts() -> Vec<Value> {
             "source": "proc",
             "options": ["nosuid", "noexec", "nodev"],
         }),
+        // A fresh sysfs mount cannot be remounted read-only once the
+        // rootfs was remounted read-only (the kernel answers EINVAL and
+        // the container fails to start), so a read-only-rootfs container
+        // relies on the root mount alone.
         json!({
             "destination": "/sys",
             "type": "sysfs",
             "source": "sysfs",
-            "options": ["nosuid", "noexec", "nodev", "ro"],
+            "options": if read_only_rootfs {
+                vec!["nosuid", "noexec", "nodev"]
+            } else {
+                vec!["nosuid", "noexec", "nodev", "ro"]
+            },
         }),
     ]
 }
@@ -478,7 +486,7 @@ pub fn render_container(
     }
 
     let mut mounts = generated_mounts(bundle)?;
-    mounts.extend(base_mounts());
+    mounts.extend(base_mounts(container.read_only_rootfs));
     for m in &container.mounts {
         mounts.push(bind_mount(
             &m.host_path,
@@ -727,7 +735,7 @@ pub fn render_pause(
         "source": "/lib",
         "options": ["rbind", "rprivate", "ro"],
     }));
-    mounts.extend(base_mounts());
+    mounts.extend(base_mounts(false));
     let mut linux = Map::new();
     let ns = namespaces(&Container {
         namespaces: sandbox.namespaces.clone(),
@@ -979,7 +987,12 @@ mod hostname_render_tests {
 
 #[cfg(test)]
 mod rootfs_propagation_tests {
-    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
+    #![allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing
+    )]
 
     use super::*;
     use crate::spec::{Container, Mount, Sandbox};
@@ -1056,5 +1069,61 @@ mod rootfs_propagation_tests {
             image: None,
         }]);
         assert!(spec["linux"]["rootfsPropagation"].is_null());
+    }
+}
+
+#[cfg(test)]
+mod readonly_rootfs_mount_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
+
+    use super::*;
+    use crate::spec::{Container, Sandbox};
+
+    fn sysfs_options(read_only_rootfs: bool) -> Vec<String> {
+        let dir = std::env::temp_dir().join("kri-ro-rootfs-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let container = Container {
+            argv: vec!["true".to_owned()],
+            read_only_rootfs,
+            ..Container::default()
+        };
+        let bundle = render_container(&container, &Sandbox::default(), &dir).unwrap();
+        let spec: serde_json::Value = serde_json::from_str(&bundle.config_json).unwrap();
+        spec["mounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["destination"] == "/sys")
+            .expect("every container mounts /sys")["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| o.as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    /// Requirement: a read-only-rootfs container must still start. A
+    /// fresh sysfs mount cannot be remounted read-only once the rootfs
+    /// was remounted read-only (the kernel answers EINVAL and the
+    /// container dies at startup), so the `/sys` mount must not carry
+    /// its own `ro` option there.
+    #[test]
+    fn readonly_rootfs_sysfs_mount_has_no_ro_option() {
+        let options = sysfs_options(true);
+        assert!(
+            !options.iter().any(|o| o == "ro"),
+            "sysfs must not request ro under a read-only rootfs: {options:?}"
+        );
+    }
+
+    /// Requirement: a writable container's `/sys` stays read-only.
+    #[test]
+    fn writable_rootfs_sysfs_mount_stays_read_only() {
+        let options = sysfs_options(false);
+        assert!(
+            options.iter().any(|o| o == "ro"),
+            "sysfs must be read-only for a writable rootfs: {options:?}"
+        );
     }
 }
