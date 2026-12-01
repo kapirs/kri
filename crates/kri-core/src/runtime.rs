@@ -683,21 +683,23 @@ fn container_namespaces(
     pause_pid: u32,
     target_pid: Option<u32>,
 ) -> Vec<(String, Namespace)> {
-    let join = |want: NsMode, holder: u32| -> Namespace {
+    let holder = target_pid.unwrap_or(pause_pid);
+    // Each namespace has its own /proc file ("ns" alone is a
+    // directory, and setns rejects it with EINVAL).
+    let join = |want: NsMode, kind: &str| -> Namespace {
         match want {
             NsMode::Host => Namespace::Host,
             NsMode::New => Namespace::New,
-            _ => Namespace::Join(format!("/proc/{holder}/ns")),
+            _ => Namespace::Join(format!("/proc/{holder}/ns/{kind}")),
         }
     };
-    let holder = target_pid.unwrap_or(pause_pid);
     vec![
-        ("pid".to_owned(), join(modes.pid, holder)),
-        ("ipc".to_owned(), join(modes.ipc, holder)),
-        ("network".to_owned(), join(modes.network, holder)),
+        ("pid".to_owned(), join(modes.pid, "pid")),
+        ("ipc".to_owned(), join(modes.ipc, "ipc")),
+        ("network".to_owned(), join(modes.network, "net")),
         // The spec sets `hostname`; crun rejects a hostname without a
         // UTS namespace, so join the pause process's.
-        ("uts".to_owned(), join(NsMode::Sandbox, holder)),
+        ("uts".to_owned(), join(NsMode::Sandbox, "uts")),
     ]
 }
 
