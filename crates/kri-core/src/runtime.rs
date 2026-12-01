@@ -228,7 +228,8 @@ async fn oom_kill_count<I: RuntimeIo>(io: &I, cgroup_path: &str) -> u64 {
     if cgroup_path.is_empty() {
         return 0;
     }
-    let container = std::path::Path::new("/sys/fs/cgroup").join(cgroup_path.trim_start_matches('/'));
+    let container =
+        std::path::Path::new("/sys/fs/cgroup").join(cgroup_path.trim_start_matches('/'));
     if let Some(count) = oom_events_of(io, &container).await {
         return count;
     }
@@ -2187,8 +2188,9 @@ fn pod_sandbox_stats_msg(status: &cri::PodSandboxStatus, u: &Usage) -> cri::PodS
 
 fn image_msg(record: &ImageRecord, spec: Option<cri::ImageSpec>) -> cri::Image {
     // The image config's user is either a numeric uid (optionally
-    // "uid:gid") or a name; the numeric form maps to the uid field and
-    // anything else to the username.
+    // "uid:gid") or a name (optionally "name:group"); the numeric head
+    // maps to the uid field and a non-numeric head to the username, the
+    // group part dropped either way.
     let head = record.config.user.split(':').next().unwrap_or_default();
     let uid = head
         .parse::<i64>()
@@ -2203,7 +2205,7 @@ fn image_msg(record: &ImageRecord, spec: Option<cri::ImageSpec>) -> cri::Image {
         username: if head.parse::<i64>().is_ok() {
             String::new()
         } else {
-            record.config.user.clone()
+            head.to_owned()
         },
         spec,
         pinned: false,

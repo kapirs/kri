@@ -1872,7 +1872,12 @@ mod cgroup_path_tests {
 
 #[cfg(test)]
 mod oom_reason_tests {
-    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
+    #![allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing
+    )]
 
     use super::*;
     use kri_core::cri::v1;
@@ -1900,9 +1905,11 @@ mod oom_reason_tests {
         // The container cgroup is already gone; only the pod's remains.
         let pod_events = PathBuf::from(format!("/sys/fs/cgroup/kri/{sid}/memory.events"));
         io.put_file(&pod_events, b"oom_kill 1\n");
-        rt.start_container(&v1::StartContainerRequest { container_id: cid.clone() })
-            .await
-            .unwrap();
+        rt.start_container(&v1::StartContainerRequest {
+            container_id: cid.clone(),
+        })
+        .await
+        .unwrap();
         io.kill(&cid, 9);
         let mut reason = String::new();
         for _ in 0..50 {
@@ -1922,5 +1929,61 @@ mod oom_reason_tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert_eq!(reason, "OOMKilled");
+    }
+}
+
+#[cfg(test)]
+mod image_user_tests {
+    #![allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing
+    )]
+
+    use super::*;
+    use kri_core::cri::v1;
+
+    async fn image_status_user(rt: &CriRuntime<FakeIo>, tag: &str) -> (i64, String) {
+        let status = rt
+            .image_status(&v1::ImageStatusRequest {
+                image: Some(v1::ImageSpec {
+                    image: tag.to_owned(),
+                    ..Default::default()
+                }),
+                verbose: false,
+            })
+            .await
+            .unwrap()
+            .image
+            .unwrap();
+        (status.uid.map_or(0, |u| u.value), status.username)
+    }
+
+    /// Requirement: ImageStatus reports the image config's user split
+    /// the way CRI defines it — a numeric user becomes `uid` and a
+    /// named user becomes `username`, the `:group` part dropped either
+    /// way (kubelet builds the container user from these fields).
+    #[tokio::test]
+    async fn image_status_splits_user_into_uid_and_username() {
+        let io = FakeIo::new();
+        let rt = runtime(&io);
+
+        let mut numeric = image("img-numeric");
+        numeric.config.user = "1000:1000".to_owned();
+        io.add_image(numeric);
+
+        let mut named = image("img-named");
+        named.config.user = "www-data:1004".to_owned();
+        io.add_image(named);
+
+        assert_eq!(
+            image_status_user(&rt, "img-numeric").await,
+            (1000, String::new())
+        );
+        assert_eq!(
+            image_status_user(&rt, "img-named").await,
+            (0, "www-data".to_owned())
+        );
     }
 }
