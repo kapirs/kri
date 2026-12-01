@@ -59,17 +59,17 @@ pub fn timestamp(nanos: i64) -> String {
     }
 }
 
-/// One complete log frame.
+/// One complete CRI log frame: `<ts> <stream> <P|F> <message>\n` — the
+/// message is everything after the tag, so it must be single-line.
 #[must_use]
 pub fn frame(nanos: i64, stream: Stream, partial: bool, message: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(message.len() + HEADER_RESERVE + 1);
     out.extend_from_slice(
         format!(
-            "{} {} {} {}\n",
+            "{} {} {} ",
             timestamp(nanos),
             stream.tag(),
             if partial { 'P' } else { 'F' },
-            message.len()
         )
         .as_bytes(),
     );
@@ -104,42 +104,36 @@ pub fn parse(data: &[u8]) -> (Vec<Entry>, usize) {
             break;
         };
         let header = String::from_utf8_lossy(header_bytes);
-        let mut words = header.split_whitespace();
-        let (Some(_time), Some(stream), Some(tag), Some(len)) =
-            (words.next(), words.next(), words.next(), words.next())
+        // The CRI record is `<ts> <stream> <P|F> <message>`: three
+        // header words, then everything up to the record newline is
+        // the message.
+        let mut words = header.splitn(4, ' ');
+        let (Some(_time), Some(stream), Some(tag)) = (words.next(), words.next(), words.next())
         else {
             pos += newline + 1;
             continue;
         };
-        let partial = match tag {
-            "F" => false,
-            "P" => true,
+        // P and F both carry a message; any other tag is a torn or
+        // foreign record and is skipped to its newline.
+        match tag {
+            "F" | "P" => {}
             _ => {
                 pos += newline + 1;
                 continue;
             }
-        };
-        let (Some(stream), Ok(len)) = (Stream::parse(stream), len.parse::<usize>()) else {
+        }
+        let Some(stream) = Stream::parse(stream) else {
             pos += newline + 1;
             continue;
         };
-        let start = newline + 1;
-        // A full frame terminates its message with a newline; a partial
-        // frame's message is exactly `len` bytes and may be any bytes.
-        let end = if partial {
-            start + len
-        } else {
-            start + len + 1
-        };
-        let message_end = if partial { end } else { end - 1 };
-        let (Some(message), Some(_)) = (rest.get(start..message_end), rest.get(start..end)) else {
-            break;
-        };
+        // The message is the fourth split onward; `None` means an
+        // empty message.
+        let message = words.next().unwrap_or_default();
         entries.push(Entry {
             stream,
-            message: message.to_vec(),
+            message: message.as_bytes().to_vec(),
         });
-        pos += end;
+        pos += newline + 1;
     }
     (entries, pos)
 }
@@ -261,7 +255,7 @@ mod tests {
         let rejoined: Vec<u8> = entries.into_iter().flat_map(|e| e.message).collect();
         assert_eq!(rejoined, line);
         let text = String::from_utf8_lossy(&out);
-        assert!(text.contains(" stdout P 16384\n"));
+        assert_eq!(text.matches(" stdout P ").count(), 2);
     }
 
     /// Requirement: a stream that ends without a newline still logs its
@@ -290,14 +284,15 @@ mod tests {
         assert_eq!(entries[2].message, b"next");
     }
 
-    /// Requirement: the header carries an RFC 3339 nanosecond timestamp,
-    /// the stream name, the tag and the message length.
+    /// Requirement: the header carries an RFC 3339 nanosecond
+    /// timestamp, the stream name, the tag — then the message on the
+    /// same line, which is what the kubelet and cri-tools parse.
     #[test]
     fn header_has_the_kubelet_format() {
         let out = frame(1_735_968_582_870_738_000, Stream::Stdout, false, b"hi");
         let text = String::from_utf8(out).unwrap();
         assert!(text.starts_with("2025-01-04T"), "{text}");
-        assert!(text.contains("Z stdout F 2\nhi\n"), "{text}");
+        assert!(text.contains("Z stdout F hi\n"), "{text}");
     }
 
     /// Requirement: a torn write leaves a partial frame at the end of

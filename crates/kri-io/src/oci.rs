@@ -861,21 +861,22 @@ pub fn parse_crun_state(out: &str, id: &str) -> Result<OciState, IoError> {
 /// the timestamp; RFC3339Nano parsers (kubelet, cri-tools) accept it.
 fn cri_record(stream: Stream, line: &[u8], partial: bool) -> Vec<u8> {
     let stamp = jiff::Timestamp::from(jiff::Zoned::now()).to_string();
-    // The CRI record is `<ts> <stream> <P|F> <len> <message>\n`: the
-    // length lets a reader split records whose message carries newlines
-    // of its own, and `P` marks a line that continues in the next
-    // record — readers concatenate partial records, so a write without
-    // a trailing newline must still land in the log as it arrives.
-    let header = format!(
-        "{} {} {} {}\n",
-        stamp,
-        stream.tag(),
-        if partial { 'P' } else { 'F' },
-        line.len()
-    );
-    let mut out = Vec::with_capacity(header.len() + line.len() + 1);
-    out.extend_from_slice(header.as_bytes());
-    out.extend_from_slice(line);
+    // The CRI record is `<ts> <stream> <P|F> <message>\n`: everything
+    // after the tag is the message, so the record terminator is the
+    // only newline and messages are single-line. `P` marks a message
+    // that continues in the next record — readers concatenate partial
+    // records, so a write without a trailing newline must still land
+    // in the log as it arrives.
+    let mut out = Vec::with_capacity(line.len() + 64);
+    out.extend_from_slice(stamp.as_bytes());
+    out.push(b' ');
+    out.extend_from_slice(stream.tag().as_bytes());
+    out.extend_from_slice(if partial { b" P " } else { b" F " });
+    if let Some(stripped) = line.strip_suffix(b"\n") {
+        out.extend_from_slice(stripped);
+    } else {
+        out.extend_from_slice(line);
+    }
     out.push(b'\n');
     out
 }
@@ -1093,10 +1094,12 @@ mod tests {
         let record = String::from_utf8(cri_record(Stream::Stdout, b"hi", false)).unwrap();
         let (stamp, rest) = record.split_once(' ').unwrap();
         assert!(stamp.contains('T') && stamp.ends_with('Z'), "{stamp}");
-        assert_eq!(rest, "stdout F 2\nhi\n");
+        assert_eq!(rest, "stdout F hi\n");
+        // A full line's newline is the message boundary, not part of
+        // the message: the record stays single-line.
         let record = String::from_utf8(cri_record(Stream::Stderr, b"oops\n", false)).unwrap();
-        assert!(record.ends_with("stderr F 5\noops\n\n"), "{record}");
+        assert!(record.ends_with("stderr F oops\n"), "{record}");
         let record = String::from_utf8(cri_record(Stream::Stdout, b"hel", true)).unwrap();
-        assert!(record.ends_with("stdout P 3\nhel\n"), "{record}");
+        assert!(record.ends_with("stdout P hel\n"), "{record}");
     }
 }
