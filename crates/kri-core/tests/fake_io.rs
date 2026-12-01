@@ -1822,3 +1822,45 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod cgroup_path_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
+
+    use super::*;
+    use kri_core::cri::v1;
+    use std::path::PathBuf;
+
+    /// Requirement: the container's `cgroupsPath` must be in the OCI
+    /// config at creation. Without it the runtime invents its own cgroup,
+    /// the CRI memory limit lands in a cgroup kri cannot attribute to the
+    /// container, and an OOM kill is reported without the `OOMKilled`
+    /// reason because the exit watcher reads the wrong memory.events.
+    #[tokio::test]
+    async fn container_config_carries_the_expected_cgroups_path() {
+        let io = FakeIo::new();
+        io.add_image(image("registry.test/app:1"));
+        let rt = runtime(&io);
+        let sid = start_pod(&rt, "cg").await;
+        let cid = rt
+            .create_container(&v1::CreateContainerRequest {
+                pod_sandbox_id: sid.clone(),
+                config: Some(container_config("app", "registry.test/app:1")),
+                sandbox_config: None,
+            })
+            .await
+            .unwrap()
+            .container_id;
+        let files = io.inner.files.lock().unwrap();
+        let config_path = PathBuf::from(format!("/state/containers/{cid}/bundle/config.json"));
+        let raw = files.get(&config_path).expect("bundle config written");
+        let parsed: serde_json::Value = serde_json::from_slice(raw).unwrap();
+        let cgroups_path = parsed["linux"]["cgroupsPath"]
+            .as_str()
+            .expect("cgroupsPath present");
+        assert!(
+            cgroups_path.ends_with(&format!("/{sid}/{cid}")),
+            "cgroupsPath must name the pod and the container: {cgroups_path}"
+        );
+    }
+}

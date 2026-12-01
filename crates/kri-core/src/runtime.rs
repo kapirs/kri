@@ -1259,8 +1259,6 @@ impl<I: RuntimeIo> CriRuntime<I> {
                 .any(|(kind, ns)| kind == "pid" && matches!(ns, Namespace::New)),
         );
         let bundle = self.bundle_dir(&id);
-        let pod_bundle = oci::render_container(&spec, &sandbox.spec, &bundle)
-            .map_err(CriError::invalid_argument)?;
         let log = self.log_path(&sandbox.spec, &config.log_path, &id)?;
         let parent = if sandbox.spec.cgroup_parent.is_empty() {
             format!(
@@ -1271,7 +1269,13 @@ impl<I: RuntimeIo> CriRuntime<I> {
         } else {
             sandbox.spec.cgroup_parent.trim_end_matches('/').to_owned()
         };
+        // The cgroup path must be in the rendered OCI config: without
+        // `cgroupsPath` the runtime invents its own cgroup, the memory
+        // limit lands outside it, and the exit watcher cannot attribute
+        // the kernel's oom_kill counter to this container.
         spec.cgroup_path = oci::container_cgroup_path(&parent, &id);
+        let pod_bundle = oci::render_container(&spec, &sandbox.spec, &bundle)
+            .map_err(CriError::invalid_argument)?;
 
         // Persist before touching the OCI runtime: a container whose
         // record never landed is cleaned up by recover as an orphan.
