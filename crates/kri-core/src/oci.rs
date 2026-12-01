@@ -501,6 +501,32 @@ pub fn render_container(
     if !ns.is_empty() {
         linux.insert("namespaces".to_owned(), json!(ns));
     }
+    // The OCI runtime defaults the container's whole mount tree to
+    // rprivate, which silently drops the peer groups of every bind
+    // copy — host mounts made after container start would never reach
+    // the container even with `rshared` mount options (crun demotes
+    // them). A mount that requests propagation therefore needs the
+    // rootfs tree itself set to at least that propagation.
+    let propagation = container
+        .mounts
+        .iter()
+        .map(|m| m.propagation)
+        .max_by_key(|p| match p {
+            Propagation::Private => 0,
+            Propagation::HostToContainer => 1,
+            Propagation::Bidirectional => 2,
+        });
+    if let Some(propagation) = propagation {
+        match propagation {
+            Propagation::Private => {}
+            Propagation::HostToContainer => {
+                linux.insert("rootfsPropagation".to_owned(), json!("rslave"));
+            }
+            Propagation::Bidirectional => {
+                linux.insert("rootfsPropagation".to_owned(), json!("rshared"));
+            }
+        }
+    }
     if matches!(
         container
             .namespaces
@@ -948,5 +974,87 @@ mod hostname_render_tests {
             "kernel hostname must fit HOST_NAME_MAX: {hostname}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod rootfs_propagation_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
+
+    use super::*;
+    use crate::spec::{Container, Mount, Sandbox};
+
+    fn spec_for(mounts: Vec<Mount>) -> serde_json::Value {
+        let dir = std::env::temp_dir().join("kri-propagation-spec-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let container = Container {
+            argv: vec!["true".to_owned()],
+            mounts,
+            ..Container::default()
+        };
+        let bundle = render_container(&container, &Sandbox::default(), &dir).unwrap();
+        serde_json::from_str(&bundle.config_json).unwrap()
+    }
+
+    /// Requirement: a mount requesting host-to-container propagation
+    /// must make the container's whole mount tree `rslave`. The OCI
+    /// runtime demotes every bind copy to private under the default
+    /// rprivate rootfs propagation, so host mounts made after the
+    /// container started would never appear in the container — which
+    /// is exactly what the CRI mount-propagation contract requires.
+    #[test]
+    fn host_to_container_mount_sets_rslave_rootfs() {
+        let spec = spec_for(vec![Mount {
+            host_path: "/tmp/host".to_owned(),
+            container_path: "/mnt".to_owned(),
+            readonly: false,
+            propagation: Propagation::HostToContainer,
+            recursive_read_only: false,
+            image: None,
+        }]);
+        assert_eq!(spec["linux"]["rootfsPropagation"], "rslave");
+    }
+
+    /// Requirement: a bidirectional mount must make the tree `rshared`,
+    /// so container mounts also reach the host (and `rshared` wins over
+    /// `rslave` when mounts mix propagations).
+    #[test]
+    fn bidirectional_mount_sets_rshared_rootfs() {
+        let spec = spec_for(vec![
+            Mount {
+                host_path: "/tmp/host".to_owned(),
+                container_path: "/mnt".to_owned(),
+                readonly: false,
+                propagation: Propagation::HostToContainer,
+                recursive_read_only: false,
+                image: None,
+            },
+            Mount {
+                host_path: "/tmp/host2".to_owned(),
+                container_path: "/mnt2".to_owned(),
+                readonly: false,
+                propagation: Propagation::Bidirectional,
+                recursive_read_only: false,
+                image: None,
+            },
+        ]);
+        assert_eq!(spec["linux"]["rootfsPropagation"], "rshared");
+    }
+
+    /// Requirement: with only private mounts the tree stays at the
+    /// runtime default (rprivate) — a shared tree would leak container
+    /// mounts to the host without any mount asking for it.
+    #[test]
+    fn private_mounts_leave_rootfs_propagation_unset() {
+        let spec = spec_for(vec![Mount {
+            host_path: "/tmp/host".to_owned(),
+            container_path: "/mnt".to_owned(),
+            readonly: false,
+            propagation: Propagation::Private,
+            recursive_read_only: false,
+            image: None,
+        }]);
+        assert!(spec["linux"]["rootfsPropagation"].is_null());
     }
 }
