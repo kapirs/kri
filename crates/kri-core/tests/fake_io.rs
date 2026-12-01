@@ -289,14 +289,17 @@ impl RuntimeIo for FakeIo {
             // the write halves live as long as the exit signal does not
             // resolve (or the holder task is dropped with the handle).
             let (mut out_tx, out_rx) = duplex(64);
-            let (mut err_tx, err_rx) = duplex(64);
+            let (err_tx, err_rx) = duplex(64);
             out_tx.write_all(b"partial\n").await.ok();
             // The write halves die when the guard task wakes: the only
-            // thing that wakes it is the signal.
+            // thing that wakes it is the signal. Until then the output
+            // streams never EOF, like a live process that prints
+            // nothing more.
             let killed = Arc::new(tokio::sync::Notify::new());
             let guard = killed.clone();
             tokio::spawn(async move {
                 guard.notified().await;
+                drop((out_tx, err_tx));
             });
             let io = self.clone();
             Ok(ExecHandle {
