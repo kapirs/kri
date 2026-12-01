@@ -15,7 +15,7 @@ use std::future::Future;
 use std::sync::{Arc, Mutex};
 
 use futures_util::{SinkExt as _, StreamExt as _};
-use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio_tungstenite::tungstenite::handshake::server::Request;
 use tokio_tungstenite::tungstenite::protocol::Message;
 
@@ -50,6 +50,123 @@ impl Chosen {
 
 type HandshakeResponse = tokio_tungstenite::tungstenite::handshake::server::Response;
 type HandshakeError = tokio_tungstenite::tungstenite::handshake::server::ErrorResponse;
+
+/// The RFC 6455 magic GUID folded into the Sec-WebSocket-Accept value.
+const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+const WS_VERSION: &str = "13";
+/// Max bytes of an upgrade request head; a real request is ~200.
+const MAX_HEAD: usize = 16 * 1024;
+
+/// `Sec-WebSocket-Accept` for a handshake key: base64(sha1(key + GUID)).
+fn accept_key(key: &str) -> String {
+    use base64::Engine as _;
+    use sha1::Digest as _;
+    let mut hasher = sha1::Sha1::new();
+    hasher.update(key.as_bytes());
+    hasher.update(WS_GUID.as_bytes());
+    base64::engine::general_purpose::STANDARD.encode(hasher.finalize())
+}
+
+/// Read an HTTP request head (everything up to the blank line).
+async fn read_head(tcp: &mut (impl AsyncRead + Unpin)) -> anyhow::Result<Vec<u8>> {
+    let mut buf = Vec::with_capacity(1024);
+    let mut chunk = [0_u8; 1024];
+    loop {
+        if buf.len() > MAX_HEAD {
+            anyhow::bail!("streaming request head exceeds {MAX_HEAD} bytes");
+        }
+        let n = tcp.read(&mut chunk).await?;
+        if n == 0 {
+            anyhow::bail!("connection closed mid upgrade request");
+        }
+        buf.extend_from_slice(chunk.get(..n).unwrap_or_default());
+        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            return Ok(buf);
+        }
+    }
+}
+
+/// Complete a WebSocket upgrade handshake by hand: tungstenite's
+/// `accept_hdr_async` hard-rejects non-GET requests, but the CRI
+/// websocket port-forward client upgrades with POST (exec and attach
+/// use GET), so any other method is our own rejection.
+async fn accept_upgrade<S>(
+    mut tcp: S,
+    callback: impl FnOnce(&Request, HandshakeResponse) -> Result<HandshakeResponse, HandshakeError>,
+) -> anyhow::Result<tokio_tungstenite::WebSocketStream<S>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let head = read_head(&mut tcp).await?;
+    let mut headers = [httparse::EMPTY_HEADER; 32];
+    let mut request = httparse::Request::new(&mut headers);
+    request
+        .parse(&head)
+        .map_err(|e| anyhow::anyhow!("malformed streaming request: {e}"))?;
+    let Some(method) = request.method else {
+        anyhow::bail!("malformed streaming request: no method");
+    };
+    if method != "GET" && method != "POST" {
+        let _ = tcp
+            .write_all(b"HTTP/1.1 405 Method Not Allowed\r\nConnection: close\r\n\r\n")
+            .await;
+        anyhow::bail!("streaming upgrade requires GET or POST, got {method}");
+    }
+    let mut key: Option<&[u8]> = None;
+    let mut version_ok = false;
+    let mut upgrade_ok = false;
+    for header in request.headers {
+        match header.name.to_ascii_lowercase().as_str() {
+            "sec-websocket-key" => key = Some(header.value),
+            "sec-websocket-version" => version_ok = header.value == WS_VERSION.as_bytes(),
+            "upgrade" => upgrade_ok = header.value.eq_ignore_ascii_case(b"websocket"),
+            _ => {}
+        }
+    }
+    let reject =
+        |reason: &str| -> anyhow::Error { anyhow::anyhow!("streaming upgrade rejected: {reason}") };
+    let key = key.ok_or_else(|| reject("missing Sec-WebSocket-Key"))?;
+    let key = std::str::from_utf8(key).map_err(|_| reject("Sec-WebSocket-Key is not UTF-8"))?;
+    if !version_ok {
+        return Err(reject("unsupported Sec-WebSocket-Version"));
+    }
+    if !upgrade_ok {
+        return Err(reject("Upgrade is not websocket"));
+    }
+    let path = request.path.unwrap_or_default();
+    let request = Request::builder()
+        .method(method)
+        .uri(path)
+        .body(())
+        .map_err(|e| anyhow::anyhow!("streaming request: {e}"))?;
+    let response = HandshakeResponse::builder()
+        .status(http::StatusCode::SWITCHING_PROTOCOLS)
+        .header("Upgrade", "websocket")
+        .header("Connection", "Upgrade")
+        .header("Sec-WebSocket-Accept", accept_key(key))
+        .body(())
+        .map_err(|e| anyhow::anyhow!("streaming response: {e}"))?;
+    let response = callback(&request, response)
+        .map_err(|e| anyhow::anyhow!("streaming handshake rejected: {e:?}"))?;
+    let (parts, ()) = response.into_parts();
+    let reason = parts.status.canonical_reason().unwrap_or_default();
+    let mut wire = format!("HTTP/1.1 {} {reason}\r\n", parts.status.as_u16());
+    for (name, value) in &parts.headers {
+        wire.push_str(name.as_str());
+        wire.push_str(": ");
+        wire.push_str(&String::from_utf8_lossy(value.as_bytes()));
+        wire.push_str("\r\n");
+    }
+    wire.push_str("\r\n");
+    tcp.write_all(wire.as_bytes()).await?;
+    tcp.flush().await?;
+    Ok(tokio_tungstenite::WebSocketStream::from_raw_socket(
+        tcp,
+        tokio_tungstenite::tungstenite::protocol::Role::Server,
+        None,
+    )
+    .await)
+}
 
 fn negotiate(request: &Request, mut response: HandshakeResponse) -> HandshakeResponse {
     let offered = request
@@ -152,9 +269,7 @@ impl<I: RuntimeIo> StreamServer<I> {
                 Ok(negotiate(request, response))
             }
         };
-        let ws = tokio_tungstenite::accept_hdr_async(tcp, callback)
-            .await
-            .map_err(|e| anyhow::anyhow!("websocket handshake: {e}"))?;
+        let ws = accept_upgrade(tcp, callback).await?;
         let (chosen, path) = std::mem::take(
             &mut *captured
                 .lock()
@@ -181,7 +296,7 @@ impl<I: RuntimeIo> StreamServer<I> {
         chosen: Chosen,
     ) -> anyhow::Result<()>
     where
-        S: AsyncRead + tokio::io::AsyncWrite + Unpin,
+        S: AsyncRead + AsyncWrite + Unpin,
     {
         let Some(StreamSession::Exec { handle, tty }) = self.rt.take_stream_session(token) else {
             tracing::warn!(%token, "exec token unknown or consumed");
@@ -279,7 +394,7 @@ impl<I: RuntimeIo> StreamServer<I> {
         chosen: Chosen,
     ) -> anyhow::Result<()>
     where
-        S: AsyncRead + tokio::io::AsyncWrite + Unpin,
+        S: AsyncRead + AsyncWrite + Unpin,
     {
         let Some(StreamSession::Attach { log, stdin }) = self.rt.take_stream_session(token) else {
             tracing::warn!(%token, "attach token unknown or consumed");
@@ -340,7 +455,7 @@ impl<I: RuntimeIo> StreamServer<I> {
         chosen: Chosen,
     ) -> anyhow::Result<()>
     where
-        S: AsyncRead + tokio::io::AsyncWrite + Unpin,
+        S: AsyncRead + AsyncWrite + Unpin,
     {
         let framed = chosen.framed();
         let ports = self.rt.port_forward_ports(token).unwrap_or_default();
@@ -440,4 +555,102 @@ fn terminal_size(payload: &[u8]) -> Option<(u16, u16)> {
         return None;
     }
     Some((u16::try_from(width).ok()?, u16::try_from(height).ok()?))
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing
+    )]
+
+    use super::*;
+
+    const KEY: &str = "dGhlIHNhbXBsZSBub25jZQ==";
+
+    fn head(method: &str, extra: &str) -> String {
+        format!(
+            "{method} /portforward/tok HTTP/1.1\r\n\
+             Host: localhost\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Version: 13\r\n\
+             Sec-WebSocket-Key: {KEY}\r\n{extra}\r\n"
+        )
+    }
+
+    /// One upgrade attempt over a duplex socket: returns the raw 101
+    /// (or error) response the server wrote.
+    #[allow(clippy::result_large_err)] // the handshake error type is tungstenite's
+    async fn upgrade(head: &str) -> anyhow::Result<Vec<u8>> {
+        let (client, server) = tokio::io::duplex(4096);
+        let task = tokio::spawn(async move {
+            accept_upgrade(server, |req, resp| Ok(negotiate(req, resp)))
+                .await
+                .map(|ws: tokio_tungstenite::WebSocketStream<_>| ws)
+        });
+        let mut client = client;
+        client.write_all(head.as_bytes()).await.unwrap();
+        let mut out = Vec::new();
+        let mut buf = [0_u8; 512];
+        loop {
+            let read =
+                tokio::time::timeout(std::time::Duration::from_secs(2), client.read(&mut buf));
+            let n = read.await.unwrap().unwrap();
+            if n == 0 {
+                break;
+            }
+            out.extend_from_slice(&buf[..n]);
+            if out.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+        task.await.unwrap()?;
+        Ok(out)
+    }
+
+    /// RFC 6455 §4.2.2's worked example fixes the accept value for a
+    /// known key.
+    #[test]
+    fn accept_key_matches_rfc6455_example() {
+        assert_eq!(accept_key(KEY), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+    }
+
+    /// CRI websocket port-forward upgrades with POST: it must complete
+    /// exactly like a GET, echoing the RFC accept value.
+    #[tokio::test]
+    async fn post_upgrade_completes() -> anyhow::Result<()> {
+        let response = upgrade(&head("POST", "")).await?;
+        let response = String::from_utf8(response)?;
+        assert!(response.starts_with("HTTP/1.1 101 "), "{response}");
+        assert!(
+            response
+                .to_lowercase()
+                .contains("sec-websocket-accept: s3pplmbitxaq9kygzzhzrbk+xoo=")
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn get_upgrade_completes() -> anyhow::Result<()> {
+        let response = upgrade(&head("GET", "")).await?;
+        assert!(String::from_utf8(response)?.starts_with("HTTP/1.1 101 "));
+        Ok(())
+    }
+
+    /// Methods outside the CRI set (exec/attach use GET, port-forward
+    /// POST) are rejected before the socket is upgraded.
+    #[tokio::test]
+    async fn put_upgrade_is_rejected() {
+        assert!(upgrade(&head("PUT", "")).await.is_err());
+    }
+
+    /// A request without Sec-WebSocket-Key is not a websocket upgrade.
+    #[tokio::test]
+    async fn missing_key_is_rejected() {
+        let head = "GET /exec/tok HTTP/1.1\r\nUpgrade: websocket\r\n\r\n";
+        assert!(upgrade(head).await.is_err());
+    }
 }
