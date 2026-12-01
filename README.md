@@ -54,5 +54,14 @@ Exec, attach and port-forward ride the CRI websocket streaming protocol
 not implemented — upstream Kubernetes removes it in 1.38, and the two
 portforward specs that need SPDY-over-websocket stay failing by design.
 
+Environment gotcha (qreta-dev): the VM's systemd PID 1 itself runs under
+seccomp filters, and seccomp filters are inherited across fork/exec —
+any daemon spawned by systemd passes them into every container and exec
+payload it spawns, so `/proc` always reports `Seccomp: 2` there and the
+two "unconfined" seccomp specs cannot pass for ANY runtime on that VM.
+Run the server from an unfiltered lineage (`sudo setsid kri server …`
+from a shell) when validating those specs; the rendered OCI spec itself
+is correct — nil and explicit-unconfined containers get no filter.
+
 Resource footprint on qreta-dev, steady state: kri ~15 MB RSS vs
 CRI-O ~51 MB and containerd ~27 MB.
