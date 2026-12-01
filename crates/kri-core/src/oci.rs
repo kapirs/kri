@@ -457,7 +457,14 @@ pub fn render_container(
     );
     process.insert(
         "noNewPrivileges".to_owned(),
-        json!(!container.privileged && container.no_new_privileges.unwrap_or(true)),
+        // An explicit NoNewPrivs=false must be honored — the payload
+        // may legitimately rely on setuid escalation — while an unset
+        // one keeps the safe runtime default unless privileged.
+        json!(match container.no_new_privileges {
+            Some(false) => false,
+            Some(true) => true,
+            None => !container.privileged,
+        }),
     );
     if container.tty {
         process.insert("terminal".to_owned(), json!(true));
@@ -1074,7 +1081,12 @@ mod rootfs_propagation_tests {
 
 #[cfg(test)]
 mod readonly_rootfs_mount_tests {
-    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
+    #![allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing
+    )]
 
     use super::*;
     use crate::spec::{Container, Sandbox};
@@ -1125,5 +1137,47 @@ mod readonly_rootfs_mount_tests {
             options.iter().any(|o| o == "ro"),
             "sysfs must be read-only for a writable rootfs: {options:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod no_new_privs_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
+
+    use super::*;
+    use crate::spec::{Container, Sandbox};
+
+    fn nnp(privileged: bool, no_new_privileges: Option<bool>) -> bool {
+        let dir = std::env::temp_dir().join("kri-nnp-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let container = Container {
+            argv: vec!["true".to_owned()],
+            privileged,
+            no_new_privileges,
+            ..Container::default()
+        };
+        let bundle = render_container(&container, &Sandbox::default(), &dir).unwrap();
+        let spec: serde_json::Value = serde_json::from_str(&bundle.config_json).unwrap();
+        let Some(v) = spec["process"].get("noNewPrivileges") else {
+            panic!("noNewPrivileges missing from process: {}", spec["process"]);
+        };
+        v.as_bool().expect("noNewPrivileges is a bool")
+    }
+
+    /// Requirement: an explicit NoNewPrivs=false must reach the OCI
+    /// process unchanged — a payload relying on setuid escalation stops
+    /// working if the runtime silently upgrades the setting to true.
+    #[test]
+    fn explicit_no_new_privs_false_is_honored() {
+        assert!(!nnp(false, Some(false)));
+    }
+
+    /// Requirement: an unset NoNewPrivs keeps the safe default (true)
+    /// for an unprivileged container and is off for a privileged one.
+    #[test]
+    fn unset_no_new_privs_follows_the_privileged_default() {
+        assert!(nnp(false, None));
+        assert!(!nnp(true, None));
     }
 }
