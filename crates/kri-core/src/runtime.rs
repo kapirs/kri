@@ -1137,6 +1137,20 @@ impl<I: RuntimeIo> CriRuntime<I> {
             .seccomp
             .clone()
             .or_else(|| sandbox.spec.seccomp.clone());
+        // A Localhost seccomp profile names a file on the host: the
+        // bundle needs its JSON text, not the path.
+        if let Some(SeccompPolicy::Localhost { profile }) = spec.seccomp.as_mut()
+            && profile.trim_start().starts_with('/')
+        {
+            let bytes = self
+                .io
+                .fs_read(Path::new(&profile.clone()))
+                .await
+                .map_err(|e| {
+                    CriError::invalid_argument(format!("read seccomp profile {profile}: {e}"))
+                })?;
+            *profile = String::from_utf8_lossy(&bytes).into_owned();
+        }
         spec.namespaces = container_namespaces(modes, sandbox.pid, {
             self.target_sandbox(
                 config
@@ -1661,9 +1675,9 @@ impl<I: RuntimeIo> CriRuntime<I> {
         &self,
         request: &cri::PortForwardRequest,
     ) -> Result<cri::PortForwardResponse, CriError> {
-        if request.port.is_empty() {
-            return Err(CriError::invalid_argument("at least one port is required"));
-        }
+        // The websocket streaming flow carries the ports on the
+        // websocket request itself, so the RPC may legitimately list
+        // none.
         let record = self.sandbox(&request.pod_sandbox_id)?;
         if record.phase != SandboxPhase::Ready {
             return Err(CriError::failed_precondition(format!(

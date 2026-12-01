@@ -645,7 +645,13 @@ impl ImageStore {
     pub fn usage(&self) -> Result<u64, StoreError> {
         let mut total = 0u64;
         for dir in ["images", "blobs"] {
-            walk(&self.inner.root.join(dir), &mut |bytes| total += bytes)?;
+            // An absent directory simply holds nothing — the store may
+            // not have pulled anything yet.
+            match std::fs::metadata(self.inner.root.join(dir)) {
+                Ok(_) => walk(&self.inner.root.join(dir), &mut |bytes| total += bytes)?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
         }
         Ok(total)
     }
