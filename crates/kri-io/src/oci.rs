@@ -1068,10 +1068,19 @@ mod tests {
         let segments = framer.push(b"lo world\nsec");
         assert_eq!(
             segments,
-            vec![Segment::Full(b"lo world\n".to_vec()), Segment::Partial(b"sec".to_vec())]
+            vec![
+                Segment::Full(b"lo world\n".to_vec()),
+                Segment::Partial(b"sec".to_vec())
+            ]
         );
-        assert_eq!(framer.push(b"ond\n"), vec![Segment::Full(b"second\n".to_vec())]);
-        assert_eq!(framer.push(b"third"), vec![Segment::Partial(b"third".to_vec())]);
+        assert_eq!(
+            framer.push(b"ond\n"),
+            vec![Segment::Full(b"ond\n".to_vec())]
+        );
+        assert_eq!(
+            framer.push(b"third"),
+            vec![Segment::Partial(b"third".to_vec())]
+        );
         assert_eq!(framer.finish(), None);
     }
 
