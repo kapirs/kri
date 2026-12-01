@@ -878,11 +878,24 @@ impl<I: RuntimeIo> CriRuntime<I> {
             let _ = self.stop_container_inner(&cid, 10).await;
         }
         let _ = self.io.oci_kill(&record.spec.pause_id, 9, true).await;
-        let _ = tokio::time::timeout(
+        // The teardown that follows must never leave a live pause process
+        // behind a deleted veth: if the grace wait expires (a lost signal
+        // shows up as exactly this 5 s stall), the SIGKILL is re-delivered
+        // once and the stop proceeds regardless.
+        if tokio::time::timeout(
             Duration::from_secs(5),
             self.io.oci_wait(&record.spec.pause_id),
         )
-        .await;
+        .await
+        .is_err()
+        {
+            let _ = self.io.oci_kill(&record.spec.pause_id, 9, true).await;
+            let _ = tokio::time::timeout(
+                Duration::from_secs(1),
+                self.io.oci_wait(&record.spec.pause_id),
+            )
+            .await;
+        }
         let _ = self.io.net_teardown(id).await;
         let mut record = self.sandbox(id)?;
         record.phase = SandboxPhase::NotReady;

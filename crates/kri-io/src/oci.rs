@@ -404,14 +404,8 @@ impl Oci {
         if pid == 0 {
             return Ok(());
         }
-        let mut args: Vec<String> = Vec::new();
-        if all {
-            args.push("--all".to_owned());
-        }
-        args.push("kill".to_owned());
-        args.push(id.to_owned());
-        args.push(signal.to_string());
-        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let refs: Vec<String> = kill_args(id, signal, all);
+        let refs: Vec<&str> = refs.iter().map(String::as_str).collect();
         if let Err(e) = self.crun(&refs).await {
             // Idempotent on a container that has already exited.
             let already_stopped = matches!(&e, IoError::NotFound(_))
@@ -666,6 +660,19 @@ impl Oci {
 }
 
 /// Is a host PID alive?
+/// The `crun kill` argv: subcommand first — crun only accepts its own
+/// flags (like `--all`) AFTER the subcommand; before it they fail with
+/// "unrecognized option" and the signal is never delivered.
+fn kill_args(id: &str, signal: i32, all: bool) -> Vec<String> {
+    let mut args = vec!["kill".to_owned()];
+    if all {
+        args.push("--all".to_owned());
+    }
+    args.push(id.to_owned());
+    args.push(signal.to_string());
+    args
+}
+
 fn proc_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;
@@ -778,6 +785,18 @@ mod tests {
     )]
 
     use super::*;
+
+    /// `--all` rides behind the `kill` subcommand: as a global flag crun
+    /// rejects it, the kill is never delivered, and every stop waits out
+    /// its full grace period before tearing the sandbox down.
+    #[test]
+    fn kill_all_flag_follows_subcommand() {
+        assert_eq!(
+            kill_args("pause-x", 9, true),
+            ["kill", "--all", "pause-x", "9"]
+        );
+        assert_eq!(kill_args("ctr", 15, false), ["kill", "ctr", "15"]);
+    }
 
     /// The table contract: field order id, pid, status, bundle, created.
     #[test]
