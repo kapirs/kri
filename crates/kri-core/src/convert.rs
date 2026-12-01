@@ -39,6 +39,25 @@ pub struct SandboxModes {
     pub user: NsMode,
 }
 
+/// The container argv: command replaces the image entrypoint, args
+/// replace the image CMD. The image defaults are only inherited for the
+/// parts the request leaves unset entirely — an explicit command with no
+/// args must not pick up the image CMD (critest runs `top` with empty
+/// args; appending busybox's `sh` CMD makes top print its usage and
+/// exit, so every exec/attach against it sees Exited).
+fn resolve_argv(
+    command: &[String],
+    args: &[String],
+    entrypoint: &[String],
+    cmd: &[String],
+) -> (Vec<String>, Vec<String>) {
+    match (!command.is_empty(), !args.is_empty()) {
+        (true, _) => (command.to_vec(), args.to_vec()),
+        (false, true) => (entrypoint.to_vec(), args.to_vec()),
+        (false, false) => (entrypoint.to_vec(), cmd.to_vec()),
+    }
+}
+
 /// Namespace choices of a container.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ContainerModes {
@@ -467,21 +486,21 @@ pub fn container(
     let sc = linux.and_then(|l| l.security_context.as_ref());
     let res = linux.and_then(|l| l.resources.as_ref());
 
-    // The kubelet's argv is command (overrides the entry point) followed
-    // by args (overrides the command); an absent part takes the image's.
+    // The kubelet's argv: command replaces the image entrypoint, args
+    // replace the image CMD. The image defaults are only inherited for
+    // the parts the request leaves unset entirely — an explicit command
+    // with no args must not pick up the image CMD (critest runs `top`
+    // with empty args; appending busybox's `sh` CMD makes top print its
+    // usage and exit, so every exec/attach against it sees Exited).
     let image_config = &image.config;
-    let entry = if config.command.is_empty() {
-        image_config.entrypoint.clone()
-    } else {
-        config.command.clone()
-    };
-    let cmd = if config.args.is_empty() {
-        image_config.cmd.clone()
-    } else {
-        config.args.clone()
-    };
+    let (entry, mut cmd) = resolve_argv(
+        &config.command,
+        &config.args,
+        &image_config.entrypoint,
+        &image_config.cmd,
+    );
     let mut argv = entry;
-    argv.extend(cmd);
+    argv.append(&mut cmd);
     let mut env: BTreeMap<String, String> = BTreeMap::new();
     for kv in &image_config.env {
         if let Some((k, v)) = kv.split_once('=') {
@@ -683,4 +702,41 @@ pub fn container(
             .collect(),
     };
     Ok((container, modes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn v(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    /// Requirement: command+args replace the image's entrypoint+CMD as
+    /// a pair — no cross-inheritance. An explicit command with empty
+    /// args runs alone (`top` stays `top`), and only a fully empty
+    /// request falls back to the image defaults.
+    #[test]
+    fn argv_overrides_are_wholesale() {
+        let entrypoint = v(&["/entry"]);
+        let cmd = v(&["sh"]);
+        assert_eq!(
+            resolve_argv(&v(&["top"]), &[], &entrypoint, &cmd),
+            (v(&["top"]), Vec::<String>::new()),
+            "command without args must not inherit the image CMD"
+        );
+        assert_eq!(
+            resolve_argv(&[], &v(&["-x"]), &entrypoint, &cmd),
+            (v(&["/entry"]), v(&["-x"]))
+        );
+        assert_eq!(
+            resolve_argv(&v(&["run"]), &v(&["-d"]), &entrypoint, &cmd),
+            (v(&["run"]), v(&["-d"]))
+        );
+        assert_eq!(
+            resolve_argv(&[], &[], &entrypoint, &cmd),
+            (entrypoint, cmd),
+            "both empty takes the image defaults"
+        );
+    }
 }
