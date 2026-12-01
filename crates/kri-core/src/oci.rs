@@ -253,6 +253,25 @@ fn default_seccomp_profile() -> Value {
     })
 }
 
+/// The pause process's filter: the default deny-list minus the
+/// hostname syscalls. It OWNS the pod's UTS namespace, and crun sets
+/// the spec hostname inside it — sethostname fails under the default
+/// filter even with CAP_SYS_ADMIN.
+fn pause_seccomp_profile() -> Value {
+    let names: Vec<&str> = DEFAULT_DENIED_SYSCALLS
+        .iter()
+        .copied()
+        .filter(|s| *s != "sethostname" && *s != "setdomainname")
+        .collect();
+    json!({
+        "defaultAction": "SCMP_ACT_ALLOW",
+        "syscalls": [{
+            "names": names,
+            "action": "SCMP_ACT_ERRNO",
+        }],
+    })
+}
+
 /// Resolve the payload seccomp profile. Unconfined omits the field, so
 /// `/proc` reports `Seccomp: 0`; Localhost embeds the JSON verbatim;
 /// unset and RuntimeDefault install the default. A privileged container
@@ -664,7 +683,7 @@ pub fn render_pause(
             json!(id_mappings(&sandbox.gid_mappings)),
         );
     }
-    linux.insert("seccomp".to_owned(), default_seccomp_profile());
+    linux.insert("seccomp".to_owned(), pause_seccomp_profile());
     linux.insert("maskedPaths".to_owned(), json!(DEFAULT_MASKED_PATHS));
     linux.insert("readonlyPaths".to_owned(), json!(DEFAULT_READONLY_PATHS));
     if !sandbox.cgroup_path().is_empty() {
