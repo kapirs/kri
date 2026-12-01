@@ -825,3 +825,40 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(test)]
+mod hostname_render_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+    use super::*;
+    use crate::spec::{Container, Sandbox};
+
+    /// A container render always carries cwd (OCI requires it) and a
+    /// kernel-safe hostname: pod names exceed HOST_NAME_MAX and crun
+    /// fails sethostname with EINVAL beyond 64 bytes.
+    #[test]
+    fn container_cwd_and_hostname_limits() {
+        let dir = std::env::temp_dir().join("kri-render-limits");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let long_name = "securitycontext-runasuser-with-a-very-long-generated-name";
+        let sandbox = Sandbox {
+            hostname: long_name.to_owned(),
+            ..Sandbox::default()
+        };
+        let container = Container {
+            argv: vec!["true".to_owned()],
+            ..Container::default()
+        };
+        let bundle = render_container(&container, &sandbox, &dir).unwrap();
+        let spec: serde_json::Value = serde_json::from_str(&bundle.config_json).unwrap();
+        let cwd = spec["process"]["cwd"].as_str().expect("cwd present");
+        assert_eq!(cwd, "/");
+        let hostname = spec["hostname"].as_str().expect("hostname present");
+        assert!(
+            hostname.len() < 64,
+            "kernel hostname must fit HOST_NAME_MAX: {hostname}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

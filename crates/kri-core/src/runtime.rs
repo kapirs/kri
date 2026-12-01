@@ -2191,3 +2191,58 @@ pub fn checkpoint_unsupported(id: &str) -> CriError {
         "checkpoint_container is not supported: container {id} cannot be checkpointed without CRIU"
     ))
 }
+
+#[cfg(test)]
+mod namespace_law_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+    use super::*;
+    use crate::spec::Namespace;
+
+    /// The pause owns a new UTS namespace: the rendered spec always
+    /// sets `hostname`, and sethostname fails without a UTS namespace
+    /// to own. (CRI has no UTS option; the runtime creates it.)
+    #[test]
+    fn pause_namespaces_include_new_uts() {
+        let modes = SandboxModes {
+            network: NsMode::New,
+            ipc: NsMode::New,
+            pid: NsMode::New,
+            user: NsMode::Host,
+        };
+        let ns = pause_namespaces(modes, &[], &[]);
+        assert_eq!(
+            ns.iter().find(|(k, _)| k == "uts"),
+            Some(&("uts".to_owned(), Namespace::New)),
+            "pause must own a new UTS namespace"
+        );
+    }
+
+    /// Containers joining pod namespaces reference each namespace's own
+    /// /proc/<pid>/ns/<kind> file — "ns" alone is a directory and setns
+    /// rejects it with EINVAL.
+    #[test]
+    fn container_joins_reference_per_kind_paths() {
+        let modes = ContainerModes {
+            network: NsMode::Sandbox,
+            ipc: NsMode::Sandbox,
+            pid: NsMode::Sandbox,
+            user: NsMode::Host,
+        };
+        let ns = container_namespaces(modes, 4242, None);
+        for (kind, ns) in &ns {
+            let Namespace::Join(path) = ns else {
+                panic!("{kind} should join the pause's namespace");
+            };
+            assert!(
+                path.ends_with(&format!("/ns/{kind}"))
+                    || (kind == "network" && path.ends_with("/ns/net")),
+                "{kind} join path must name the namespace file: {path}"
+            );
+            assert!(
+                !path.ends_with("/ns"),
+                "join path must not be the ns directory"
+            );
+        }
+    }
+}
