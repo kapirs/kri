@@ -301,11 +301,14 @@ impl<I: RuntimeIo> CriRuntime<I> {
     }
 
     /// The log file of a container: `log_path` under the pod's log
-    /// directory, or a file under the root when the kubelet named neither.
-    fn log_path(sandbox: &Sandbox, log_path: &str, id: &str) -> Result<PathBuf, CriError> {
+    /// directory, or a file under the container's own storage when the
+    /// kubelet named neither — never a path relative to the daemon's
+    /// working directory.
+    fn log_path(&self, sandbox: &Sandbox, log_path: &str, id: &str) -> Result<PathBuf, CriError> {
         if log_path.is_empty() {
             if sandbox.log_directory.is_empty() {
-                return Ok(PathBuf::from(&sandbox.id)
+                return Ok(self
+                    .container_dir(id)
                     .join("logs")
                     .join(format!("{id}.log")));
             }
@@ -1193,7 +1196,7 @@ impl<I: RuntimeIo> CriRuntime<I> {
         let bundle = self.bundle_dir(&id);
         let pod_bundle = oci::render_container(&spec, &sandbox.spec, &bundle)
             .map_err(CriError::invalid_argument)?;
-        let log = Self::log_path(&sandbox.spec, &config.log_path, &id)?;
+        let log = self.log_path(&sandbox.spec, &config.log_path, &id)?;
         let parent = if sandbox.spec.cgroup_parent.is_empty() {
             format!(
                 "{}/{}",

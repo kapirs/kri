@@ -1172,6 +1172,55 @@ mod tests {
         assert!(files.contains_key(&PathBuf::from("/state/logs/web/app.log.1")));
     }
 
+    /// Requirement: a container whose request names neither log_path nor
+    /// a sandbox log_directory still gets a log file — an absolute path
+    /// under the runtime's storage, never one relative to the daemon's
+    /// working directory.
+    #[tokio::test]
+    async fn log_without_a_kubelet_path_is_still_absolute() {
+        let io = FakeIo::new();
+        io.add_image(image_record("registry.test/app:1"));
+        let rt = runtime(&io);
+        let _ = start_pod(&rt, "bare").await;
+        let mut pod_cfg = sandbox_config("bare2");
+        pod_cfg.log_directory = String::new();
+        let sid = rt
+            .run_pod_sandbox(&v1::RunPodSandboxRequest {
+                config: Some(pod_cfg),
+                runtime_handler: String::new(),
+            })
+            .await
+            .unwrap()
+            .pod_sandbox_id;
+        let mut cfg = container_config("app", "registry.test/app:1");
+        cfg.log_path = String::new();
+        let cid = rt
+            .create_container(&v1::CreateContainerRequest {
+                pod_sandbox_id: sid.clone(),
+                config: Some(cfg),
+                sandbox_config: None,
+            })
+            .await
+            .unwrap()
+            .container_id;
+        let status = rt
+            .container_status(&v1::ContainerStatusRequest {
+                container_id: cid.clone(),
+                verbose: false,
+            })
+            .await
+            .unwrap()
+            .status
+            .unwrap();
+        let log = PathBuf::from(&status.log_path);
+        assert!(log.is_absolute(), "log path must be absolute: {log:?}");
+        assert!(
+            status.log_path.ends_with(&format!("{cid}.log")),
+            "log path names the container: {}",
+            status.log_path
+        );
+    }
+
     /// Requirement: ExecSync collects both streams and the exit code,
     /// and honors its timeout by killing the process.
     #[tokio::test]
