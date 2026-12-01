@@ -1871,6 +1871,113 @@ mod cgroup_path_tests {
 }
 
 #[cfg(test)]
+mod container_seccomp_tests {
+    #![allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing
+    )]
+
+    use super::*;
+    use kri_core::cri::v1;
+    use std::path::PathBuf;
+
+    /// Requirement: a container runs under the seccomp profile IT names —
+    /// a container with no profile runs unconfined even when the pod
+    /// security context carries RuntimeDefault (the pod profile filters
+    /// only the pause process). cri-tools expects `Seccomp: 0` when pod
+    /// and container are both nil, and explicit unconfined must beat the
+    /// pod default; only an explicit RuntimeDefault on the container may
+    /// install the filter.
+    async fn rendered_container_seccomp(
+        pod_seccomp: Option<v1::security_profile::ProfileType>,
+        container_seccomp: Option<v1::security_profile::ProfileType>,
+    ) -> bool {
+        let io = FakeIo::new();
+        io.add_image(image("registry.test/app:1"));
+        let rt = runtime(&io);
+        let mut sandbox = sandbox_config("sec");
+        if let Some(profile) = pod_seccomp {
+            sandbox
+                .linux
+                .as_mut()
+                .unwrap()
+                .security_context
+                .as_mut()
+                .unwrap()
+                .seccomp = Some(v1::SecurityProfile {
+                profile_type: profile as i32,
+                localhost_ref: String::new(),
+            });
+        }
+        let sid = rt
+            .run_pod_sandbox(&v1::RunPodSandboxRequest {
+                config: Some(sandbox),
+                runtime_handler: String::new(),
+            })
+            .await
+            .unwrap()
+            .pod_sandbox_id;
+        let mut config = container_config("app", "registry.test/app:1");
+        if let Some(seccomp) = container_seccomp {
+            config
+                .linux
+                .as_mut()
+                .unwrap()
+                .security_context
+                .as_mut()
+                .unwrap()
+                .seccomp = Some(v1::SecurityProfile {
+                profile_type: seccomp as i32,
+                localhost_ref: String::new(),
+            });
+        }
+        let cid = rt
+            .create_container(&v1::CreateContainerRequest {
+                pod_sandbox_id: sid,
+                config: Some(config),
+                sandbox_config: None,
+            })
+            .await
+            .unwrap()
+            .container_id;
+        let files = io.inner.files.lock().unwrap();
+        let raw = files
+            .get(&PathBuf::from(format!(
+                "/state/containers/{cid}/bundle/config.json"
+            )))
+            .expect("bundle config written");
+        let parsed: serde_json::Value = serde_json::from_slice(raw).unwrap();
+        parsed["linux"].get("seccomp").is_some()
+    }
+
+    #[tokio::test]
+    async fn profileless_container_is_unconfined_despite_pod_default() {
+        assert!(
+            !rendered_container_seccomp(
+                Some(v1::security_profile::ProfileType::RuntimeDefault),
+                None,
+            )
+            .await,
+            "no filter may be installed for a container without a profile"
+        );
+    }
+
+    #[tokio::test]
+    async fn explicit_container_profile_is_installed() {
+        assert!(
+            rendered_container_seccomp(
+                None,
+                Some(v1::security_profile::ProfileType::RuntimeDefault),
+            )
+            .await,
+            "an explicit container RuntimeDefault installs the filter"
+        );
+    }
+}
+
+#[cfg(test)]
 mod oom_reason_tests {
     #![allow(
         clippy::unwrap_used,

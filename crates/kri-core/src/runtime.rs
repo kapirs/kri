@@ -1212,10 +1212,11 @@ impl<I: RuntimeIo> CriRuntime<I> {
         .await?;
         spec.run_as_user = Some(i64::from(uid));
         spec.run_as_group = Some(i64::from(gid));
-        spec.seccomp = spec
-            .seccomp
-            .clone()
-            .or_else(|| sandbox.spec.seccomp.clone());
+        // The container's own profile stands alone: a container that names
+        // none runs unconfined even when the pod security context sets one —
+        // the pod profile filters only the pause process (cri-tools expects
+        // Seccomp 0 when pod and container are both nil, and explicit
+        // unconfined beats the pod default).
         // Image volumes bind the named image's rootfs read-only: the
         // image must already be in the store (the kubelet pulls it).
         for m in &mut spec.mounts {
