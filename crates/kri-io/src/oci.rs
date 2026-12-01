@@ -223,22 +223,10 @@ impl Oci {
             let stdout = child.stdout.take();
             let stderr = child.stderr.take();
             if let Some(out) = stdout {
-                let file = tokio::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(path)
-                    .await
-                    .map_err(|e| context(&e, "open container log"))?;
-                tokio::spawn(pump_cri_log(out, file, Stream::Stdout));
+                tokio::spawn(pump_cri_log(out, path.to_path_buf(), Stream::Stdout));
             }
             if let Some(err) = stderr {
-                let file = tokio::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(path)
-                    .await
-                    .map_err(|e| context(&e, "open container log"))?;
-                tokio::spawn(pump_cri_log(err, file, Stream::Stderr));
+                tokio::spawn(pump_cri_log(err, path.to_path_buf(), Stream::Stderr));
             }
         }
         // The init PID appears once crun has forked the payload. A
@@ -931,7 +919,7 @@ impl CriFramer {
 /// Failing pumps must not kill the container: the log just misses data.
 async fn pump_cri_log<R: tokio::io::AsyncRead + Unpin>(
     mut reader: R,
-    mut file: AsyncFile,
+    path: PathBuf,
     stream: Stream,
 ) {
     let mut framer = CriFramer::default();
@@ -940,6 +928,9 @@ async fn pump_cri_log<R: tokio::io::AsyncRead + Unpin>(
         match reader.read(&mut buf).await {
             Ok(0) | Err(_) => break,
             Ok(n) => {
+                let Some(mut file) = open_log(&path).await else {
+                    return;
+                };
                 for segment in framer.push(buf.get(..n).unwrap_or_default()) {
                     let (bytes, partial) = match segment {
                         Segment::Full(bytes) => (bytes, false),
@@ -950,14 +941,31 @@ async fn pump_cri_log<R: tokio::io::AsyncRead + Unpin>(
                         return;
                     }
                 }
+                // Records are flushed per batch so a rotation
+                // (ReopenContainerLog) cannot strand output in the
+                // renamed file.
+                if file.flush().await.is_err() {
+                    return;
+                }
             }
         }
     }
-    if let Some(rest) = framer.finish() {
+    if let Some(rest) = framer.finish()
+        && let Some(mut file) = open_log(&path).await
+    {
         let record = cri_record(stream, &rest, false);
         let _ = file.write_all(&record).await;
+        let _ = file.flush().await;
     }
-    let _ = file.flush().await;
+}
+
+async fn open_log(path: &Path) -> Option<AsyncFile> {
+    tokio::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .await
+        .ok()
 }
 
 #[cfg(test)]
