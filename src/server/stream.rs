@@ -325,14 +325,11 @@ impl<I: RuntimeIo> StreamServer<I> {
             }
         };
         let ws = accept_upgrade(tcp, callback).await?;
-        tracing::debug!("handshake complete");
         let (chosen, path) = std::mem::take(
             &mut *captured
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
-        let token = path.rsplit('/').next().unwrap_or_default().to_owned();
-        let _ = &token;
         if let Some(kind) = path.strip_prefix("/exec/") {
             self.exec(ws, kind, chosen).await
         } else if let Some(kind) = path.strip_prefix("/attach/") {
@@ -358,7 +355,6 @@ impl<I: RuntimeIo> StreamServer<I> {
             tracing::warn!(%token, "exec token unknown or consumed");
             return Ok(());
         };
-        tracing::debug!(%token, "exec session taken");
         let framed = chosen.framed();
         let ExecHandle {
             pid: _,
@@ -404,14 +400,11 @@ impl<I: RuntimeIo> StreamServer<I> {
         let stdout_task = pump(stdout, STREAM_STDOUT, out_tx.clone());
         let stderr_task = (!tty).then(|| pump(stderr, STREAM_STDERR, out_tx.clone()));
         drop(out_tx);
-        tracing::debug!(%token, "exec pumps running");
-        let mut why = "out closed";
         loop {
             let msg = tokio::select! {
                 out = out_rx.recv() => match out {
                     Some((id, data)) => {
                         if ws.send(frame(id, &data, framed)).await.is_err() {
-                            why = "send failed";
                             break;
                         }
                         continue;
@@ -420,10 +413,7 @@ impl<I: RuntimeIo> StreamServer<I> {
                 },
                 frame = ws.next() => match frame {
                     Some(Ok(Message::Binary(bytes))) => bytes,
-                    Some(Ok(Message::Close(_)) | Err(_)) | None => {
-                        why = "client closed";
-                        break;
-                    }
+                    Some(Ok(Message::Close(_)) | Err(_)) | None => break,
                     Some(Ok(Message::Ping(payload))) => {
                         reply_ping(&mut ws, &payload).await;
                         continue;
@@ -444,7 +434,6 @@ impl<I: RuntimeIo> StreamServer<I> {
             }
         }
         close_clean(&mut ws).await;
-        tracing::debug!(why, token, "exec stream ended");
         // The exec process dies with its client: nothing can read its
         // streams once the WebSocket is gone.
         let _ = signal(9);
@@ -539,11 +528,7 @@ impl<I: RuntimeIo> StreamServer<I> {
             }
             let (entries, used) = kri_core::logs::parse(&pending);
             pending.drain(..used);
-            tracing::debug!(
-                entries = entries.len(),
-                raw = ?buf.get(..n).map(String::from_utf8_lossy),
-                "attach log chunk"
-            );
+            tracing::debug!(entries = entries.len(), "attach log chunk");
             for entry in entries {
                 let id = stream_id(entry.stream);
                 if ws.send(frame(id, &entry.message, framed)).await.is_err() {
