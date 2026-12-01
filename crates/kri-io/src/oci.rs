@@ -947,30 +947,30 @@ mod tests {
     fn state_table_no_data_line_is_error() {
         assert!(parse_crun_state("ID PID STATUS BUNDLE CREATED\n", "x").is_err());
     }
-}
-/// Requirement: container logs are CRI records — every complete
-/// line carries `<ts> <stream> F`, chunk boundaries never split a
-/// record, and a trailing partial line is flushed once at EOF
-/// (kubelet and cri-tools parse this format; a raw fd redirect
-/// breaks every log-verification test).
-#[test]
-fn cri_log_lines_are_framed_across_chunks() {
-    let mut framer = CriFramer::default();
-    assert!(framer.push(b"hello").is_empty());
-    let lines = framer.push(b" world\nsec");
-    assert_eq!(lines, vec![b"hello world\n".to_vec()]);
-    assert!(framer.push(b"ond\n").is_empty());
-    let rest = framer.finish();
-    assert_eq!(rest, Some(b"third".to_vec()));
-    assert_eq!(framer.finish(), None);
-}
+    /// Requirement: container logs are CRI records — every complete
+    /// line carries `<ts> <stream> F`, chunk boundaries never split a
+    /// record, and a trailing partial line is flushed once at EOF
+    /// (kubelet and cri-tools parse this format; a raw fd redirect
+    /// breaks every log-verification test).
+    #[test]
+    fn cri_log_lines_are_framed_across_chunks() {
+        let mut framer = CriFramer::default();
+        assert_eq!(framer.push(b"hello"), Vec::<Vec<u8>>::new());
+        let lines = framer.push(b" world\nsec");
+        assert_eq!(lines, vec![b"hello world\n".to_vec()]);
+        assert_eq!(framer.push(b"ond\n"), vec![b"second\n".to_vec()]);
+        assert_eq!(framer.push(b"third"), Vec::<Vec<u8>>::new());
+        assert_eq!(framer.finish(), Some(b"third".to_vec()));
+        assert_eq!(framer.finish(), None);
+    }
 
-#[test]
-fn cri_record_has_header_and_newline() {
-    let record = String::from_utf8(cri_record(Stream::Stdout, b"hi")).unwrap();
-    let (stamp, rest) = record.split_once(' ').unwrap();
-    assert!(stamp.contains('T') && stamp.ends_with('Z'), "{stamp}");
-    assert_eq!(rest, "stdout F hi\n");
-    let record = String::from_utf8(cri_record(Stream::Stderr, b"oops\n")).unwrap();
-    assert!(record.ends_with("stderr F oops\n"), "{record}");
+    #[test]
+    fn cri_record_has_header_and_newline() {
+        let record = String::from_utf8(cri_record(Stream::Stdout, b"hi")).unwrap();
+        let (stamp, rest) = record.split_once(' ').unwrap();
+        assert!(stamp.contains('T') && stamp.ends_with('Z'), "{stamp}");
+        assert_eq!(rest, "stdout F hi\n");
+        let record = String::from_utf8(cri_record(Stream::Stderr, b"oops\n")).unwrap();
+        assert!(record.ends_with("stderr F oops\n"), "{record}");
+    }
 }
