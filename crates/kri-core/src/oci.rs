@@ -286,11 +286,16 @@ fn pause_seccomp_profile() -> Value {
 /// profile JSON verbatim (the runtime reads the referenced file before
 /// rendering); RuntimeDefault installs the default. A privileged
 /// container is never filtered.
-fn seccomp_profile(container: &Container, sandbox: &Sandbox) -> Result<Option<Value>, String> {
+///
+/// The sandbox profile is deliberately NOT consulted: at the CRI level
+/// the pod security context filters only the pause process; a container
+/// with no profile of its own is unconfined (cri-tools expects
+/// `Seccomp: 0` when both pod and container name no profile).
+fn seccomp_profile(container: &Container) -> Result<Option<Value>, String> {
     if container.privileged {
         return Ok(None);
     }
-    match container.seccomp.as_ref().or(sandbox.seccomp.as_ref()) {
+    match container.seccomp.as_ref() {
         None | Some(SeccompPolicy::Unconfined) => Ok(None),
         Some(SeccompPolicy::Localhost { profile }) => {
             Ok(Some(serde_json::from_str(profile).map_err(|e| {
@@ -559,7 +564,7 @@ pub fn render_container(
             json!(id_mappings(&container.gid_mappings)),
         );
     }
-    if let Some(profile) = seccomp_profile(container, sandbox)? {
+    if let Some(profile) = seccomp_profile(container)? {
         linux.insert("seccomp".to_owned(), profile);
     }
     if !container.privileged {
@@ -877,7 +882,10 @@ mod seccomp_render_tests {
     use super::*;
     use crate::spec::{Container, Sandbox};
 
-    fn render_with(seccomp: Option<&SeccompPolicy>) -> serde_json::Value {
+    fn render_with(
+        seccomp: Option<&SeccompPolicy>,
+        sandbox_seccomp: Option<&SeccompPolicy>,
+    ) -> serde_json::Value {
         let container = Container {
             argv: vec!["true".to_owned()],
             seccomp: seccomp.cloned(),
@@ -885,6 +893,7 @@ mod seccomp_render_tests {
         };
         let sandbox = Sandbox {
             hostname: "t".to_owned(),
+            seccomp: sandbox_seccomp.cloned(),
             ..Sandbox::default()
         };
         let dir = std::env::temp_dir().join("kri-seccomp-render");
@@ -896,13 +905,21 @@ mod seccomp_render_tests {
 
     /// A container that names no profile — and one that explicitly says
     /// unconfined — must run unfiltered: /proc reports Seccomp mode 0.
+    /// The pod's own profile filters only the pause process, so a
+    /// RuntimeDefault sandbox must NOT leak its filter into a profile-less
+    /// container (cri-tools expects Seccomp 0 when pod and container are
+    /// both nil).
     #[test]
     fn absent_or_unconfined_seccomp_omits_the_filter() {
-        for seccomp in [None, Some(&SeccompPolicy::Unconfined)] {
-            let spec = render_with(seccomp);
+        for (seccomp, sandbox_seccomp) in [
+            (None, None),
+            (Some(&SeccompPolicy::Unconfined), None),
+            (None, Some(&SeccompPolicy::RuntimeDefault)),
+        ] {
+            let spec = render_with(seccomp, sandbox_seccomp);
             assert!(
                 spec["linux"].get("seccomp").is_none(),
-                "no seccomp filter may be installed: {seccomp:?}"
+                "no seccomp filter may be installed: container {seccomp:?}, sandbox {sandbox_seccomp:?}"
             );
         }
     }
@@ -910,7 +927,7 @@ mod seccomp_render_tests {
     /// RuntimeDefault installs a filter: /proc reports Seccomp mode 2.
     #[test]
     fn runtime_default_installs_the_filter() {
-        let spec = render_with(Some(&SeccompPolicy::RuntimeDefault));
+        let spec = render_with(Some(&SeccompPolicy::RuntimeDefault), None);
         assert_eq!(
             spec["linux"]["seccomp"]["defaultAction"], "SCMP_ACT_ALLOW",
             "the default profile is allow-with-deny-list"

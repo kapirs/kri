@@ -148,11 +148,25 @@ pub fn extract_layer(mut reader: impl Read, dest: &Path) -> Result<(), StoreErro
         if root {
             let uid = entry.header().uid().unwrap_or(0);
             let gid = entry.header().gid().unwrap_or(0);
+            let target = dest.join(&relative);
             let _ = std::os::unix::fs::lchown(
-                dest.join(&relative),
+                &target,
                 u32::try_from(uid).ok(),
                 u32::try_from(gid).ok(),
             );
+            // A chown that changes the owner clears the setuid/setgid
+            // bits (POSIX), so the header mode must be re-applied after
+            // ownership — image payloads rely on setuid escalation.
+            // Symlinks are skipped: chmod through one would retarget the
+            // link's destination.
+            if !entry.header().entry_type().is_symlink()
+                && let Ok(mode) = entry.header().mode()
+            {
+                let _ = std::fs::set_permissions(
+                    &target,
+                    std::os::unix::fs::PermissionsExt::from_mode(mode),
+                );
+            }
         }
     }
     std::io::copy(&mut reader, &mut std::io::sink())?;
@@ -278,6 +292,35 @@ mod tests {
         let sum: u32 = block.iter().map(|b| u32::from(*b)).sum();
         block[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
         block.to_vec()
+    }
+
+    /// A setuid file must keep its setuid bit after extraction. As root,
+    /// the ownership application (chown) clears the bit — POSIX says a
+    /// chown that changes the owner drops setuid/setgid — so the header
+    /// mode has to be re-applied afterwards; image payloads depend on
+    /// setuid escalation (cri-tools NoNewPrivs "allow escalation when
+    /// false" spec).
+    #[test]
+    fn setuid_entry_keeps_its_bit() {
+        let tmp = std::env::temp_dir().join("kri-extract-suid");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mut tarball = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_size(1);
+        header.set_mode(0o4755);
+        tarball
+            .append_data(&mut header, "./usr/local/bin/prog", &b"x"[..])
+            .unwrap();
+        let data = tarball.into_inner().unwrap();
+        extract_layer(&data[..], &tmp).unwrap();
+        let mode = std::os::unix::fs::PermissionsExt::mode(
+            &std::fs::metadata(tmp.join("usr/local/bin/prog"))
+                .unwrap()
+                .permissions(),
+        );
+        assert_eq!(mode & 0o7777, 0o4755);
     }
 
     /// Layers legitimately lead with "./" (the rootfs itself); it must

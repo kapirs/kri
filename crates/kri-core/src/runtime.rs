@@ -2186,7 +2186,7 @@ fn pod_sandbox_stats_msg(status: &cri::PodSandboxStatus, u: &Usage) -> cri::PodS
 
 // ---- images ---------------------------------------------------------------
 
-fn image_msg(record: &ImageRecord, spec: Option<cri::ImageSpec>) -> cri::Image {
+fn image_msg(record: &ImageRecord) -> cri::Image {
     // The image config's user is either a numeric uid (optionally
     // "uid:gid") or a name (optionally "name:group"); the numeric head
     // maps to the uid field and a non-numeric head to the username, the
@@ -2207,7 +2207,7 @@ fn image_msg(record: &ImageRecord, spec: Option<cri::ImageSpec>) -> cri::Image {
         } else {
             head.to_owned()
         },
-        spec,
+        spec: None,
         pinned: false,
     }
 }
@@ -2266,8 +2266,11 @@ impl<I: RuntimeIo> CriRuntime<I> {
             .image_status(&reference)
             .await
             .map_err(|e| io_err(&e, "image status"))?;
+        // Spec echoes the PULL-time image spec, not the query reference:
+        // every reference (tag, id, digest) must resolve to the identical
+        // status document (cri-tools compares them byte-for-byte).
         Ok(cri::ImageStatusResponse {
-            image: record.map(|r| image_msg(&r, request.image.clone())),
+            image: record.as_ref().map(image_msg),
             info: std::collections::HashMap::new(),
         })
     }
@@ -2302,7 +2305,7 @@ impl<I: RuntimeIo> CriRuntime<I> {
                     || r.repo_digests.iter().any(|d| d == &filter)
                     || r.repo_tags.iter().any(|t| t.starts_with(&filter))
             })
-            .map(|r| image_msg(r, None))
+            .map(image_msg)
             .collect();
         Ok(cri::ListImagesResponse { images })
     }
