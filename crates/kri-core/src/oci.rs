@@ -564,7 +564,7 @@ pub fn render_container(
         "root".to_owned(),
         json!({"path": "rootfs", "readonly": container.read_only_rootfs}),
     );
-    spec.insert("hostname".to_owned(), json!(sandbox.hostname));
+    spec.insert("hostname".to_owned(), json!(hostname(&sandbox.hostname)));
     spec.insert("mounts".to_owned(), json!(mounts));
     spec.insert("linux".to_owned(), Value::Object(linux));
     let config_json = serde_json::to_string_pretty(&Value::Object(spec))
@@ -573,6 +573,13 @@ pub fn render_container(
         config_json,
         files: etc_files(sandbox)?,
     })
+}
+
+/// Kernel hostnames are limited to HOST_NAME_MAX (64) bytes, and
+/// sethostname fails with EINVAL beyond that — truncate the pod name.
+#[must_use]
+fn hostname(name: &str) -> String {
+    name.chars().take(63).collect()
 }
 
 /// The `/etc` files of a pod: its hostname, the hosts line for the pod
@@ -707,7 +714,7 @@ pub fn render_pause(
             "rlimits": [{"type": "RLIMIT_NOFILE", "soft": 1024, "hard": 1024}],
         },
         "root": {"path": "rootfs", "readonly": true},
-        "hostname": sandbox.hostname,
+        "hostname": hostname(&sandbox.hostname),
         "mounts": mounts,
         "linux": Value::Object(linux),
     });
