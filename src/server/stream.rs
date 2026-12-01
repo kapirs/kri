@@ -470,6 +470,7 @@ impl<I: RuntimeIo> StreamServer<I> {
             return Ok(());
         };
         let framed = chosen.framed();
+        tracing::debug!(framed, "attach session streaming");
         let mut reader = log;
         let mut pending: Vec<u8> = Vec::new();
         let mut buf = vec![0_u8; 8192];
@@ -514,7 +515,11 @@ impl<I: RuntimeIo> StreamServer<I> {
             }
             let (entries, used) = kri_core::logs::parse(&pending);
             pending.drain(..used);
-            tracing::debug!(entries = entries.len(), "attach log chunk");
+            tracing::debug!(
+                entries = entries.len(),
+                raw = ?buf.get(..n).map(String::from_utf8_lossy),
+                "attach log chunk"
+            );
             for entry in entries {
                 let id = stream_id(entry.stream);
                 if ws.send(frame(id, &entry.message, framed)).await.is_err() {
