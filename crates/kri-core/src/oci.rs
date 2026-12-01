@@ -677,8 +677,12 @@ pub fn render_pause(
             "env": ["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"],
             "cwd": "/",
             "user": {"uid": 0, "gid": 0},
+            // CAP_SYS_ADMIN is the one capability the pause process
+            // needs: crun sets `hostname` in its new UTS namespace and
+            // sethostname fails without CAP_SYS_ADMIN there.
             "capabilities": {
-                "bounding": [], "effective": [], "permitted": [], "inheritable": [], "ambient": [],
+                "bounding": ["CAP_SYS_ADMIN"], "effective": ["CAP_SYS_ADMIN"],
+                "permitted": ["CAP_SYS_ADMIN"], "inheritable": [], "ambient": [],
             },
             "noNewPrivileges": true,
             "rlimits": [{"type": "RLIMIT_NOFILE", "soft": 1024, "hard": 1024}],
