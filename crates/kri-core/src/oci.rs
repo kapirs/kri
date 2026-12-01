@@ -396,9 +396,16 @@ pub fn render_container(
                 .collect::<Vec<_>>()
         ),
     );
-    if !container.working_dir.is_empty() {
-        process.insert("cwd".to_owned(), json!(container.working_dir));
-    }
+    // OCI requires cwd even when the image and the request leave it
+    // unset (busybox images carry no working_dir).
+    process.insert(
+        "cwd".to_owned(),
+        json!(if container.working_dir.is_empty() {
+            "/"
+        } else {
+            container.working_dir.as_str()
+        }),
+    );
     let (uid, gid) = identity::uid_gid(container)?;
     process.insert(
         "user".to_owned(),
