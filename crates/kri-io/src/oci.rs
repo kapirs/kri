@@ -236,10 +236,20 @@ impl Oci {
         let mut pid = 0;
         // 10s of 100ms polls: many sandboxes start at once on small
         // machines, and a slow start is far more common than a hang.
+        // A Stopped state is a SUCCESSFUL start of a short-lived
+        // container: `crun run` is synchronous and fast-exiting
+        // payloads are gone before they are ever observed Running —
+        // under CRI that is an Exited container, not a start failure.
+        let mut exited: Option<i32> = None;
         for _ in 0..100 {
             match self.crun_state(id).await {
                 Ok(state) if state.status == OciStatus::Running && state.pid > 0 => {
                     pid = state.pid;
+                    break;
+                }
+                Ok(state) if state.status == OciStatus::Stopped => {
+                    pid = state.pid;
+                    exited = Some(-1);
                     break;
                 }
                 // Registered but not yet running, or not yet in the
@@ -255,6 +265,14 @@ impl Oci {
                 "container {id} did not report a pid"
             )));
         }
+        if exited.is_some() {
+            // The payload is gone; reap the run child so the exit code
+            // the CRI layer reports is the real one.
+            let code = child.wait().await.map(|s| s.code().unwrap_or(-1));
+            if let Ok(code) = code {
+                exited = Some(code);
+            }
+        }
         {
             let mut state = self.state.lock().await;
             let Some(entry) = state.get_mut(id) else {
@@ -265,6 +283,9 @@ impl Oci {
             entry.pid = pid;
             entry.stdin.clone_from(&stdin_writer);
             entry.owned = true;
+            if let Some(code) = exited {
+                entry.exit_code = Some(code);
+            }
         }
         Ok(RunHandle {
             pid,
