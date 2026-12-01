@@ -291,10 +291,14 @@ impl RuntimeIo for LinuxIo {
     }
 
     async fn log_reopen(&self, container_id: &str, path: &Path) -> Result<String, IoError> {
+        // A container that has logged nothing yet has no file to rotate:
+        // reopening must still succeed and start a fresh file.
         let archived = format!("{}.{}", path.display(), std::process::id());
-        tokio::fs::rename(path, &archived)
-            .await
-            .map_err(|e| io_ctx(&e, "rotate log"))?;
+        if path.exists() {
+            tokio::fs::rename(path, &archived)
+                .await
+                .map_err(|e| io_ctx(&e, "rotate log"))?;
+        }
         tokio::fs::File::create(path)
             .await
             .map_err(|e| io_ctx(&e, "recreate log"))?;

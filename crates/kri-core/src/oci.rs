@@ -272,24 +272,24 @@ fn pause_seccomp_profile() -> Value {
     })
 }
 
-/// Resolve the payload seccomp profile. Unconfined omits the field, so
-/// `/proc` reports `Seccomp: 0`; Localhost embeds the JSON verbatim;
-/// unset and RuntimeDefault install the default. A privileged container
-/// is never filtered.
+/// Resolve the payload seccomp profile. Unconfined — an explicit
+/// Unconfined policy or a request that names no profile at all — omits
+/// the field, so `/proc` reports `Seccomp: 0`; Localhost embeds the
+/// profile JSON verbatim (the runtime reads the referenced file before
+/// rendering); RuntimeDefault installs the default. A privileged
+/// container is never filtered.
 fn seccomp_profile(container: &Container, sandbox: &Sandbox) -> Result<Option<Value>, String> {
     if container.privileged {
         return Ok(None);
     }
-    Ok(
-        match container.seccomp.as_ref().or(sandbox.seccomp.as_ref()) {
-            Some(SeccompPolicy::Unconfined) => None,
-            Some(SeccompPolicy::Localhost { profile }) => Some(
-                serde_json::from_str(profile)
-                    .map_err(|e| format!("seccomp profile is not valid JSON: {e}"))?,
-            ),
-            None | Some(SeccompPolicy::RuntimeDefault) => Some(default_seccomp_profile()),
-        },
-    )
+    match container.seccomp.as_ref().or(sandbox.seccomp.as_ref()) {
+        None | Some(SeccompPolicy::Unconfined) => Ok(None),
+        Some(SeccompPolicy::Localhost { profile }) => Ok(Some(
+            serde_json::from_str(profile)
+                .map_err(|e| format!("seccomp profile is not valid JSON: {e}"))?,
+        )),
+        Some(SeccompPolicy::RuntimeDefault) => Ok(Some(default_seccomp_profile())),
+    }
 }
 
 fn selinux_label(container: &Container, sandbox: &Sandbox) -> Option<String> {
@@ -575,6 +575,39 @@ pub fn render_container(
     })
 }
 
+#[cfg(test)]
+mod pause_sysctl_render_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+    use super::*;
+    use crate::spec::Sandbox;
+    use std::collections::BTreeMap;
+
+    /// The pause owns the pod's namespaces, so pod sysctls are written
+    /// by its spec: a sysctl the request sets must appear in the
+    /// rendered pause spec, or /proc/sys never shows it in the pod.
+    #[test]
+    fn pause_spec_carries_pod_sysctls() {
+        let mut sysctls = BTreeMap::new();
+        sysctls.insert("kernel.msgmnb".to_owned(), "100".to_owned());
+        let sandbox = Sandbox {
+            hostname: "t".to_owned(),
+            sysctls,
+            ..Sandbox::default()
+        };
+        let dir = std::env::temp_dir().join("kri-pause-sysctl");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let bundle = render_pause(&sandbox, &dir, Path::new("/bin/true")).unwrap();
+        let spec: serde_json::Value = serde_json::from_str(&bundle.config_json).unwrap();
+        assert_eq!(
+            spec["linux"]["sysctl"]["kernel.msgmnb"], "100",
+            "pod sysctls must be set by the pause spec"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// Kernel hostnames are limited to HOST_NAME_MAX (64) bytes, and
 /// sethostname fails with EINVAL beyond that — truncate the pod name.
 #[must_use]
@@ -691,6 +724,12 @@ pub fn render_pause(
         );
     }
     linux.insert("seccomp".to_owned(), pause_seccomp_profile());
+    if !sandbox.sysctls.is_empty() {
+        // The pause owns the pod's namespaces, so pod sysctls are
+        // written by ITS spec; crun applies them while it still holds
+        // CAP_SYS_ADMIN in the new namespaces.
+        linux.insert("sysctl".to_owned(), json!(sandbox.sysctls));
+    }
     linux.insert("maskedPaths".to_owned(), json!(DEFAULT_MASKED_PATHS));
     linux.insert("readonlyPaths".to_owned(), json!(DEFAULT_READONLY_PATHS));
     if !sandbox.cgroup_path().is_empty() {
@@ -786,6 +825,54 @@ pub fn stop_signal_of(container: &Container) -> i32 {
         default_stop_signal()
     } else {
         container.stop_signal
+    }
+}
+
+#[cfg(test)]
+mod seccomp_render_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+    use super::*;
+    use crate::spec::{Container, Sandbox};
+
+    fn render_with(seccomp: Option<&SeccompPolicy>) -> serde_json::Value {
+        let container = Container {
+            argv: vec!["true".to_owned()],
+            seccomp: seccomp.cloned(),
+            ..Container::default()
+        };
+        let sandbox = Sandbox {
+            hostname: "t".to_owned(),
+            ..Sandbox::default()
+        };
+        let dir = std::env::temp_dir().join("kri-seccomp-render");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let bundle = render_container(&container, &sandbox, &dir).unwrap();
+        serde_json::from_str(&bundle.config_json).unwrap()
+    }
+
+    /// A container that names no profile — and one that explicitly says
+    /// unconfined — must run unfiltered: /proc reports Seccomp mode 0.
+    #[test]
+    fn absent_or_unconfined_seccomp_omits_the_filter() {
+        for seccomp in [None, Some(&SeccompPolicy::Unconfined)] {
+            let spec = render_with(seccomp);
+            assert!(
+                spec["linux"].get("seccomp").is_none(),
+                "no seccomp filter may be installed: {seccomp:?}"
+            );
+        }
+    }
+
+    /// RuntimeDefault installs a filter: /proc reports Seccomp mode 2.
+    #[test]
+    fn runtime_default_installs_the_filter() {
+        let spec = render_with(Some(&SeccompPolicy::RuntimeDefault));
+        assert_eq!(
+            spec["linux"]["seccomp"]["defaultAction"], "SCMP_ACT_ALLOW",
+            "the default profile is allow-with-deny-list"
+        );
     }
 }
 

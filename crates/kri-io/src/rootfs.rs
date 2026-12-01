@@ -27,7 +27,7 @@ const OVERLAY_MOUNTED: &str = ".kri-overlay";
 pub async fn prepare(
     image_rootfs: &Path,
     container_dir: &Path,
-    readonly: bool,
+    #[allow(unused_variables)] readonly: bool,
 ) -> Result<(), IoError> {
     let rootfs = container_dir.join("rootfs");
     // Replace whatever a previous lifecycle left there.
@@ -47,15 +47,10 @@ pub async fn prepare(
             .map_err(|e| context(&e, "create empty rootfs"))?;
         return Ok(());
     }
-    if readonly {
-        // A relative symlink keeps the bundle movable; the absolute form
-        // is simpler and the bundle never moves.
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(image_rootfs, &rootfs)
-            .map_err(|e| context(&e, "link image rootfs"))?;
-        return Ok(());
-    }
-    // Overlay: lower = the shared image, upper/work = container-private.
+    // Overlay even for a read-only root: the read-only rule is carried
+    // by the spec's `root.readonly`, and the overlay keeps the image
+    // rootfs pristine while still allowing mount targets to be
+    // created before crun remounts the root.
     let upper = container_dir.join("upper");
     let work = container_dir.join("work");
     tokio::fs::create_dir_all(&upper)
@@ -93,7 +88,24 @@ pub async fn prepare(
         )));
     }
     std::fs::write(rootfs.join(OVERLAY_MOUNTED), b"").map_err(|e| context(&e, "mark overlay"))?;
+    ensure_etc_targets(&rootfs);
     Ok(())
+}
+
+/// The generated `/etc` bind mounts (hostname, hosts, resolv.conf) need
+/// existing target files: crun does not create missing targets, and a
+/// read-only root cannot grow them at mount time.
+fn ensure_etc_targets(rootfs: &Path) {
+    let etc = rootfs.join("etc");
+    if !etc.is_dir() {
+        return;
+    }
+    for name in ["hostname", "hosts", "resolv.conf"] {
+        let target = etc.join(name);
+        if !target.exists() {
+            let _ = std::fs::write(&target, b"");
+        }
+    }
 }
 
 /// Undo `prepare`: unmount a live overlay, drop a symlink. Succeeds when

@@ -156,6 +156,9 @@ pub struct Container {
     pub id: String,
     pub sandbox_id: String,
     pub name: String,
+    /// The container's own metadata attempt, echoed verbatim.
+    #[serde(default)]
+    pub attempt: u32,
     /// The reference the kubelet asked for, verbatim.
     pub image_ref: String,
     /// The `<repo>@sha256:...` form the pull resolved to.
@@ -274,6 +277,7 @@ impl Default for Container {
             id: String::new(),
             sandbox_id: String::new(),
             name: String::new(),
+            attempt: 0,
             image_ref: String::new(),
             image_digest_ref: String::new(),
             image_id: String::new(),

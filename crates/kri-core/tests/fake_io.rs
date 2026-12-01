@@ -1119,6 +1119,39 @@ mod tests {
         .unwrap();
     }
 
+    /// Requirement: the container's own metadata attempt is echoed
+    /// verbatim in status and list — not the sandbox's.
+    #[tokio::test]
+    async fn container_status_echoes_its_own_attempt() {
+        let io = FakeIo::new();
+        io.add_image(image_record("registry.test/app:1"));
+        let rt = runtime(&io);
+        let sid = start_pod(&rt, "web").await;
+        let mut cfg = container_config("app", "registry.test/app:1");
+        if let Some(meta) = cfg.metadata.as_mut() {
+            meta.attempt = 2;
+        }
+        let cid = rt
+            .create_container(&v1::CreateContainerRequest {
+                pod_sandbox_id: sid,
+                config: Some(cfg),
+                sandbox_config: None,
+            })
+            .await
+            .unwrap()
+            .container_id;
+        let status = rt
+            .container_status(&v1::ContainerStatusRequest {
+                container_id: cid,
+                verbose: false,
+            })
+            .await
+            .unwrap()
+            .status
+            .unwrap();
+        assert_eq!(status.metadata.unwrap().attempt, 2);
+    }
+
     /// Requirement: the log file lands at log_directory/log_path, an
     /// absolute or traversing log_path is rejected, and reopen rotates
     /// the current file away.

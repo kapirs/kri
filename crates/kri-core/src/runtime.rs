@@ -217,6 +217,23 @@ fn is_owned_id(id: &str) -> bool {
             && id[6..].bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
+/// The cgroup v2 `memory.events` `oom_kill` counter of a container, 0
+/// when the cgroup cannot be read (cgroup v1, a missing controller).
+async fn oom_kill_count<I: RuntimeIo>(io: &I, cgroup_path: &str) -> u64 {
+    if cgroup_path.is_empty() {
+        return 0;
+    }
+    let path = std::path::Path::new("/sys/fs/cgroup").join(cgroup_path.trim_start_matches('/'));
+    let Ok(bytes) = io.fs_read(&path).await else {
+        return 0;
+    };
+    String::from_utf8_lossy(&bytes)
+        .lines()
+        .find_map(|l| l.strip_prefix("oom_kill "))
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
 impl<I: RuntimeIo> Clone for CriRuntime<I> {
     fn clone(&self) -> Self {
         Self {
@@ -428,14 +445,24 @@ impl<I: RuntimeIo> CriRuntime<I> {
 
     // ---- events ----------------------------------------------------------
 
-    fn spawn_watcher(&self, id: &str) {
+    fn spawn_watcher(&self, id: &str, cgroup_path: &str) {
         let shared = Arc::clone(&self.shared);
         let io = Arc::clone(&self.io);
         let id = id.to_owned();
+        let cgroup_path = cgroup_path.to_owned();
         tokio::spawn(async move {
             match io.oci_wait(&id).await {
                 Ok(code) => {
-                    if shared.container_exited(&id, code, "") {
+                    // The container's cgroup is fresh at creation, so a
+                    // nonzero `oom_kill` count can only come from this
+                    // run: the kernel killed the payload on memory
+                    // pressure and the reason must say so.
+                    let reason = if oom_kill_count(io.as_ref(), &cgroup_path).await > 0 {
+                        "OOMKilled"
+                    } else {
+                        ""
+                    };
+                    if shared.container_exited(&id, code, reason) {
                         // The event publish reads fresh state; fire and forget.
                     }
                 }
@@ -552,6 +579,7 @@ impl<I: RuntimeIo> CriRuntime<I> {
             if record.phase() == ContainerPhase::Running {
                 match self.io.oci_state(&id).await {
                     Ok(s) if s.status == crate::io::OciStatus::Running => {
+                        let cgroup = record.spec.cgroup_path.clone();
                         lock(&self.shared.state).containers.insert(
                             id.clone(),
                             LiveContainer {
@@ -560,7 +588,7 @@ impl<I: RuntimeIo> CriRuntime<I> {
                                 changed: Arc::new(Notify::new()),
                             },
                         );
-                        self.spawn_watcher(&id);
+                        self.spawn_watcher(&id, &cgroup);
                         continue;
                     }
                     Ok(s) => record.exited(s.exit_code.unwrap_or(255), now_nanos(), ""),
@@ -683,11 +711,14 @@ fn pause_namespaces(
     out
 }
 
-/// The namespace holders of one application container.
+/// The namespace holders of one application container. `pause_pid_ns`
+/// says the pause process owns a PID namespace; when it does not (a
+/// pid-CONTAINER sandbox), a container in POD mode creates its own.
 fn container_namespaces(
     modes: ContainerModes,
     pause_pid: u32,
     target_pid: Option<u32>,
+    pause_pid_ns: bool,
 ) -> Vec<(String, Namespace)> {
     let holder = target_pid.unwrap_or(pause_pid);
     // Each namespace has its own /proc file ("ns" alone is a
@@ -696,6 +727,9 @@ fn container_namespaces(
         match want {
             NsMode::Host => Namespace::Host,
             NsMode::New => Namespace::New,
+            // POD joins the pause's namespace; a pause without a PID
+            // namespace leaves nothing to join.
+            NsMode::Sandbox if kind == "pid" && !pause_pid_ns => Namespace::New,
             _ => Namespace::Join(format!("/proc/{holder}/ns/{kind}")),
         }
     };
@@ -1181,18 +1215,27 @@ impl<I: RuntimeIo> CriRuntime<I> {
                 })?;
             *profile = String::from_utf8_lossy(&bytes).into_owned();
         }
-        spec.namespaces = container_namespaces(modes, sandbox.pid, {
-            self.target_sandbox(
-                config
-                    .linux
-                    .as_ref()
-                    .and_then(|l| l.security_context.as_ref())
-                    .and_then(|s| s.namespace_options.as_ref())
-                    .map(|ns| ns.target_id.as_str()),
-                "pid",
-            )?
-            .map(|s| s.pid)
-        });
+        spec.namespaces = container_namespaces(
+            modes,
+            sandbox.pid,
+            {
+                self.target_sandbox(
+                    config
+                        .linux
+                        .as_ref()
+                        .and_then(|l| l.security_context.as_ref())
+                        .and_then(|s| s.namespace_options.as_ref())
+                        .map(|ns| ns.target_id.as_str()),
+                    "pid",
+                )?
+                .map(|s| s.pid)
+            },
+            sandbox
+                .spec
+                .namespaces
+                .iter()
+                .any(|(kind, ns)| kind == "pid" && matches!(ns, Namespace::New)),
+        );
         let bundle = self.bundle_dir(&id);
         let pod_bundle = oci::render_container(&spec, &sandbox.spec, &bundle)
             .map_err(CriError::invalid_argument)?;
@@ -1286,7 +1329,7 @@ impl<I: RuntimeIo> CriRuntime<I> {
             Arc::clone(&live.changed)
         };
         self.persist_container(&self.container(id)?.0).await?;
-        self.spawn_watcher(id);
+        self.spawn_watcher(id, &record.spec.cgroup_path);
         changed.notify_waiters();
         self.publish(id, cri::ContainerEventType::ContainerStartedEvent);
         Ok(cri::StartContainerResponse {})
@@ -1406,7 +1449,7 @@ impl<I: RuntimeIo> CriRuntime<I> {
             id: s.id.clone(),
             metadata: Some(cri::ContainerMetadata {
                 name: s.name.clone(),
-                attempt: sandbox_attempt(self, &s.sandbox_id),
+                attempt: s.attempt,
             }),
             state: i32::from(record.cri_state()),
             created_at: record.created_at,
@@ -1426,7 +1469,28 @@ impl<I: RuntimeIo> CriRuntime<I> {
             message: record.message.clone(),
             labels: hm(&s.labels),
             annotations: hm(&s.annotations),
-            mounts: Vec::new(),
+            mounts: s
+                .mounts
+                .iter()
+                .map(|m| cri::Mount {
+                    container_path: m.container_path.clone(),
+                    host_path: m.host_path.clone(),
+                    readonly: m.readonly,
+                    propagation: match m.propagation {
+                        crate::spec::Propagation::Private => {
+                            i32::from(cri::MountPropagation::PropagationPrivate)
+                        }
+                        crate::spec::Propagation::HostToContainer => {
+                            i32::from(cri::MountPropagation::PropagationHostToContainer)
+                        }
+                        crate::spec::Propagation::Bidirectional => {
+                            i32::from(cri::MountPropagation::PropagationBidirectional)
+                        }
+                    },
+                    recursive_read_only: m.recursive_read_only,
+                    ..Default::default()
+                })
+                .collect(),
             log_path: record.log_path.clone(),
             resources: Some(cri::ContainerResources {
                 linux: Some(record.resources()),
@@ -1482,7 +1546,7 @@ impl<I: RuntimeIo> CriRuntime<I> {
                     pod_sandbox_id: s.sandbox_id.clone(),
                     metadata: Some(cri::ContainerMetadata {
                         name: s.name.clone(),
-                        attempt: 0,
+                        attempt: s.attempt,
                     }),
                     image: Some(cri::ImageSpec {
                         image: s.image_ref.clone(),
@@ -1544,11 +1608,6 @@ impl<I: RuntimeIo> CriRuntime<I> {
             .map_err(|e| io_err(&e, "reopen log"))?;
         Ok(cri::ReopenContainerLogResponse {})
     }
-}
-
-/// The sandbox attempt count is echoed from its metadata.
-fn sandbox_attempt<I: RuntimeIo>(rt: &CriRuntime<I>, sandbox_id: &str) -> u32 {
-    rt.sandbox(sandbox_id).map_or(0, |s| s.spec.attempt)
 }
 
 // ---- exec, attach, port-forward -------------------------------------------
@@ -1875,6 +1934,10 @@ impl<I: RuntimeIo> CriRuntime<I> {
                 (filter.id.is_empty() || filter.id == live.record.spec.id)
                     && (filter.pod_sandbox_id.is_empty()
                         || filter.pod_sandbox_id == live.record.spec.sandbox_id)
+                    && filter
+                        .label_selector
+                        .iter()
+                        .all(|(k, v)| live.record.spec.labels.get(k) == Some(v))
                     && live.record.phase() == ContainerPhase::Running
             })
             .map(|(id, _)| id.clone())
@@ -2065,13 +2128,22 @@ fn pod_sandbox_stats_msg(status: &cri::PodSandboxStatus, u: &Usage) -> cri::PodS
 // ---- images ---------------------------------------------------------------
 
 fn image_msg(record: &ImageRecord, spec: Option<cri::ImageSpec>) -> cri::Image {
+    // The image config's user is either a numeric uid (optionally
+    // "uid:gid") or a name; the numeric form maps to the uid field and
+    // anything else to the username.
+    let head = record.config.user.split(':').next().unwrap_or_default();
+    let uid = head.parse::<i64>().ok().map(|v| cri::Int64Value { value: v });
     cri::Image {
         id: record.id.clone(),
         repo_tags: record.repo_tags.clone(),
         repo_digests: record.repo_digests.clone(),
         size: record.size,
-        uid: None,
-        username: record.config.user.clone(),
+        uid,
+        username: if head.parse::<i64>().is_ok() {
+            String::new()
+        } else {
+            record.config.user.clone()
+        },
         spec,
         pinned: false,
     }
@@ -2293,6 +2365,7 @@ mod namespace_law_tests {
             },
             4242,
             None,
+            true,
         );
         assert_eq!(
             container.iter().find(|(k, _)| k == "mount"),
@@ -2312,7 +2385,7 @@ mod namespace_law_tests {
             pid: NsMode::Sandbox,
             user: NsMode::Host,
         };
-        let ns = container_namespaces(modes, 4242, None);
+        let ns = container_namespaces(modes, 4242, None, true);
         for (kind, ns) in &ns {
             // Mount is per-container; every other namespace joins the
             // pause process's.

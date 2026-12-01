@@ -95,6 +95,10 @@ fn sandbox_mode(mode: i32, kind: &str) -> Result<NsMode, CriError> {
         Ok(cri::NamespaceMode::Pod) => Ok(NsMode::New),
         Ok(cri::NamespaceMode::Node) => Ok(NsMode::Host),
         Ok(cri::NamespaceMode::Target) => Ok(NsMode::Target),
+        // pid CONTAINER: the pod shares no PID namespace — the pause
+        // process stays in the host's and every container creates its
+        // own (container_mode maps POD to a new namespace in that case).
+        Ok(cri::NamespaceMode::Container) if kind == "pid" => Ok(NsMode::Host),
         Ok(cri::NamespaceMode::Container) => Err(invalid(format!(
             "NamespaceOption.{kind} CONTAINER is not valid for a sandbox"
         ))),
@@ -617,6 +621,10 @@ pub fn container(
         id: id.to_owned(),
         sandbox_id: sandbox.id.clone(),
         name,
+        attempt: config
+            .metadata
+            .as_ref()
+            .map_or(0, |m| m.attempt),
         image_ref: config.image.as_ref().map_or_else(String::new, |i| {
             if i.user_specified_image.is_empty() {
                 i.image.clone()

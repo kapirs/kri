@@ -225,15 +225,17 @@ pub fn parse_config(bytes: &[u8]) -> Result<ImageConfig, StoreError> {
         Entrypoint: Option<Vec<String>>,
         Cmd: Option<Vec<String>>,
         Env: Option<Vec<String>>,
-        User: String,
-        WorkingDir: String,
-        Volumes: BTreeMap<String, serde_json::Value>,
-        Labels: BTreeMap<String, String>,
+        User: Option<String>,
+        WorkingDir: Option<String>,
+        Volumes: Option<BTreeMap<String, serde_json::Value>>,
+        Labels: Option<BTreeMap<String, String>>,
     }
     #[derive(Deserialize, Default)]
     #[serde(default)]
     struct Oci {
-        config: Settings,
+        // A null `config` is legal in the wild: every field of the
+        // settings struct is optional, so the section is simply absent.
+        config: Option<Settings>,
     }
     let oci: Oci = serde_json::from_slice(bytes)?;
     let Settings {
@@ -244,14 +246,14 @@ pub fn parse_config(bytes: &[u8]) -> Result<ImageConfig, StoreError> {
         WorkingDir,
         Volumes,
         Labels,
-    } = oci.config;
+    } = oci.config.unwrap_or_default();
     Ok(ImageConfig {
         entrypoint: Entrypoint.unwrap_or_default(),
         cmd: Cmd.unwrap_or_default(),
         env: Env.unwrap_or_default(),
-        user: User,
-        working_dir: WorkingDir,
-        volumes: Volumes.into_keys().collect(),
-        labels: Labels,
+        user: User.unwrap_or_default(),
+        working_dir: WorkingDir.unwrap_or_default(),
+        volumes: Volumes.unwrap_or_default().into_keys().collect(),
+        labels: Labels.unwrap_or_default(),
     })
 }

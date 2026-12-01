@@ -596,12 +596,59 @@ impl Oci {
         } else {
             Stdio::piped()
         });
+        // crun writes the exec'd process's pid here once it has forked:
+        // a timeout must kill THAT process, not the crun exec front
+        // end — the payload runs in its own process group inside the
+        // container's namespaces.
+        let pid_file = std::env::temp_dir().join(format!(
+            "kri-exec-{}-{}.pid",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        argv.push("--pid-file".to_owned());
+        argv.push(pid_file.to_string_lossy().into_owned());
+        let mut command = Command::new(argv.first().cloned().unwrap_or_default());
+        command.args(argv.iter().skip(1));
+        command.stdin(if process.stdin {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        });
+        command.stdout(Stdio::piped());
+        command.stderr(if process.tty {
+            Stdio::null()
+        } else {
+            Stdio::piped()
+        });
         command.process_group(0);
         command.kill_on_drop(true);
         let mut child = command
             .spawn()
             .map_err(|e| context(&e, "spawn crun exec"))?;
         let pid = child.id().unwrap_or(0);
+        // Poll briefly for the payload's pid; the file appears as soon
+        // as crun has forked, well before the process does real work.
+        let payload_pid = {
+            let mut found = 0_u32;
+            for _ in 0..50 {
+                if let Ok(v) = std::fs::read_to_string(&pid_file)
+                    .unwrap_or_default()
+                    .trim()
+                    .parse::<u32>()
+                {
+                    found = v;
+                    break;
+                }
+                if child.try_wait().is_ok_and(|s| s.is_some()) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let _ = std::fs::remove_file(&pid_file);
+            found
+        };
         let stdin: Option<StdinWriter> = child.stdin.take().map(|s| StdinWriter::new(Box::new(s)));
         let stdout: ByteStream = Box::pin(
             child
@@ -637,9 +684,14 @@ impl Oci {
             stdout,
             stderr,
             signal: Arc::new(move |sig| {
-                // The exec process leads its own group, so a negative
-                // pid reaches its whole tree.
-                let rc = unsafe { libc::kill(-exec_pid.cast_signed(), sig) };
+                // The exec'd process leaves the front end's process
+                // group: kill it directly when its pid is known, and
+                // the front end's group as the fallback.
+                let rc = if payload_pid > 0 {
+                    unsafe { libc::kill(payload_pid.cast_signed(), sig) }
+                } else {
+                    unsafe { libc::kill(-exec_pid.cast_signed(), sig) }
+                };
                 if rc == 0 {
                     Ok(())
                 } else {
