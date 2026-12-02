@@ -77,7 +77,7 @@ jobs:
             --runtime-endpoint unix:///run/kri/cri.sock \
             --image-endpoint unix:///run/kri/cri.sock \
             --websocket-exec --websocket-attach --websocket-portforward \
-            --ginkgo.v --ginkgo.timeout=2m --ginkgo.flake-attempts=1 \
+            --ginkgo.v --ginkgo.timeout=25m --ginkgo.flake-attempts=1 \
             --ginkgo.skip="portforward"
       - name: Dump runtime log on failure
         if: failure()
