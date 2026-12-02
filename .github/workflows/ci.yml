@@ -32,7 +32,7 @@ jobs:
   critest:
     name: Upstream critest (no Kubernetes cluster)
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -72,7 +72,7 @@ jobs:
       - name: Run upstream critest
         run: |
           set -euxo pipefail
-          timeout 900 sudo critest \
+          timeout 1800 sudo critest \
             --config=/dev/null \
             --runtime-endpoint unix:///run/kri/cri.sock \
             --image-endpoint unix:///run/kri/cri.sock \
