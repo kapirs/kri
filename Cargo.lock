@@ -774,6 +774,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "knri"
+version = "0.1.0"
+source = "git+https://github.com/kapirs/knri.git#46845edc6deb7d81cc676dcaf2a845747ef37a1e"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "kri-core",
+ "prost",
+ "prost-build",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "kri"
 version = "0.1.0"
 dependencies = [
@@ -785,9 +800,9 @@ dependencies = [
  "hyper-util",
  "jiff",
  "k8s-cri",
+ "knri",
  "kri-core",
  "kri-io",
- "kri-nri",
  "serde_json",
  "sha1",
  "tempfile",
@@ -826,21 +841,6 @@ dependencies = [
  "libc",
  "serde_json",
  "tempfile",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "kri-nri"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "kri-core",
- "prost",
- "prost-build",
- "tempfile",
- "thiserror 2.0.21",
  "tokio",
  "tracing",
 ]
