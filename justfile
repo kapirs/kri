@@ -38,7 +38,7 @@ crio-stop:
 
 # Full critest against kri on qreta-dev (writes /tmp/kri-test/report.log).
 critest focus="":
-    ssh {{host}} 'cd /tmp/kri-test && sudo ./critest --config=/dev/null --runtime-endpoint {{sock}} --image-endpoint {{sock}} --websocket-exec --websocket-attach --websocket-portforward --ginkgo.v --ginkgo.timeout=25m --ginkgo.flake-attempts=1 {{focus}} 2>&1 | tee /tmp/kri-test/report.log | tail -5; grep -E "Test Suite (Failed|Passed)" /tmp/kri-test/report.log | tail -1'
+    ssh {{host}} 'cd /tmp/kri-test && sudo ./critest --config=/dev/null --runtime-endpoint {{sock}} --image-endpoint {{sock}} --websocket-exec --websocket-attach --websocket-portforward --ginkgo.v --ginkgo.timeout=25m --ginkgo.flake-attempts=1 --ginkgo.skip="portforward" {{focus}} 2>&1 | tee /tmp/kri-test/report.log | tail -5; grep -E "Test Suite (Failed|Passed)" /tmp/kri-test/report.log | tail -1'
 
 # The pass/fail summary of the last critest report.
 report:

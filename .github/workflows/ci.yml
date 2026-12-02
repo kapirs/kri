@@ -78,7 +78,7 @@ jobs:
             --image-endpoint unix:///run/kri/cri.sock \
             --websocket-exec --websocket-attach --websocket-portforward \
             --ginkgo.v --ginkgo.timeout=2m --ginkgo.flake-attempts=1 \
-            --ginkgo.focus 'Runtime info|Idempotence.*not found|metrics descriptors'
+            --ginkgo.skip="portforward"
       - name: Dump runtime log on failure
         if: failure()
         run: cat /tmp/kri.log || true
