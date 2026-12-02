@@ -23,6 +23,34 @@ fn context(e: &std::io::Error, what: &str) -> IoError {
     IoError::Failed(format!("{what}: {e}"))
 }
 
+/// The `iptables -t nat -D` argvs that delete every kri-marked rule in
+/// one `iptables -S` listing. Each `-A <chain> <spec…>` line carrying
+/// the runtime's comment becomes `-t nat -D <chain> <spec…>`; foreign
+/// rules and non-append lines are left untouched. Only rules kri itself
+/// installed carry the `kri-` comment, so the sweep cannot damage rules
+/// owned by anything else on the host.
+fn stale_kri_rules(listing: &str) -> Vec<Vec<String>> {
+    listing
+        .lines()
+        .filter_map(|line| {
+            let spec = line.trim().strip_prefix("-A ")?;
+            let chain_end = spec.find(' ')?;
+            let (chain, rest) = spec.split_at(chain_end);
+            if !rest.split_whitespace().any(|w| w.starts_with("kri-")) {
+                return None;
+            }
+            let mut argv: Vec<String> = vec![
+                "-t".to_owned(),
+                "nat".to_owned(),
+                "-D".to_owned(),
+                chain.to_owned(),
+            ];
+            argv.extend(rest.split_whitespace().map(ToOwned::to_owned));
+            Some(argv)
+        })
+        .collect()
+}
+
 /// The host network side of the runtime.
 #[derive(Debug)]
 pub struct Net {
@@ -35,6 +63,8 @@ pub struct Net {
     published: Mutex<BTreeMap<String, Vec<PortMap>>>,
     /// Egress masquerade installed once for the pod subnet.
     masquerade_installed: Mutex<bool>,
+    /// The stale-rule sweep already ran for this daemon life.
+    nat_swept: Mutex<bool>,
 }
 
 impl Net {
@@ -49,6 +79,7 @@ impl Net {
             settings,
             published: Mutex::new(BTreeMap::new()),
             masquerade_installed: Mutex::new(false),
+            nat_swept: Mutex::new(false),
         }
     }
 
@@ -88,6 +119,27 @@ impl Net {
         matches!(self.run(argv, false).await, Ok(()))
     }
 
+    async fn run_output(&self, argv: &[String]) -> Result<String, IoError> {
+        let Some((program, words)) = argv.split_first() else {
+            return Err(IoError::InvalidArgument("empty argv".to_owned()));
+        };
+        let out = Command::new(program)
+            .args(words)
+            .stdin(Stdio::null())
+            .output()
+            .await
+            .map_err(|e| context(&e, "network command"))?;
+        if out.status.success() {
+            Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        } else {
+            Err(IoError::Failed(format!(
+                "{} failed: {}",
+                argv.join(" "),
+                String::from_utf8_lossy(&out.stderr).trim()
+            )))
+        }
+    }
+
     fn ip(&self, words: &[&str]) -> Vec<String> {
         let mut argv = vec![self.ip_bin.clone()];
         argv.extend(words.iter().map(|w| (*w).to_owned()));
@@ -105,6 +157,33 @@ impl Net {
         if !self.run_ok(&self.ip(&["link", "show", bridge])).await {
             self.run(&self.ip(&["link", "add", bridge, "type", "bridge"]), true)
                 .await?;
+        }
+        // The port-mapping bookkeeping (`published`) is in-memory only, so
+        // after a daemon restart no teardown can ever delete the DNAT rules
+        // of pods from the previous life — they shadow the host ports of
+        // future pods and DNAT into dead pod IPs. kri does not re-adopt
+        // pods across restarts, so at bridge creation EVERY kri-commented
+        // NAT rule is stale and gets swept.
+        if !*self
+            .nat_swept
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            for table in ["PREROUTING", "OUTPUT", "POSTROUTING"] {
+                if let Ok(rules) = self
+                    .run_output(&self.iptables(&["-t", "nat", "-S", table]))
+                    .await
+                {
+                    for rule in stale_kri_rules(&rules) {
+                        let refs: Vec<&str> = rule.iter().map(String::as_str).collect();
+                        let _ = self.run(&self.iptables(&refs), false).await;
+                    }
+                }
+            }
+            *self
+                .nat_swept
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
         }
         self.run(
             &self.ip(&[
@@ -409,6 +488,59 @@ mod dnat_tests {
             container_port: 80,
             udp: false,
         }
+    }
+
+    /// The port-mapping bookkeeping dies with the daemon, so rules from a
+    /// previous life would shadow host ports and DNAT into dead pod IPs
+    /// forever. The startup sweep must turn every kri-commented `-A` line
+    /// into a delete argv — including the pre-fix `-d 0.0.0.0/32` shape —
+    /// and must leave foreign rules and non-append lines alone.
+    #[test]
+    fn sweep_converts_kri_rules_to_deletes_and_spares_foreign_ones() {
+        let listing = "\
+-A PREROUTING -d 0.0.0.0/32 -p tcp -m tcp --dport 12000 -m comment --comment kri-80 -j DNAT --to-destination 10.88.0.2:80
+-A PREROUTING -p tcp -m tcp --dport 12000 -m comment --comment kri-80 -j DNAT --to-destination 10.88.0.10:80
+-A PREROUTING -p tcp -m tcp --dport 80 -m comment --comment docker-80 -j DNAT --to-destination 172.17.0.2:80
+-A PREROUTING -m comment --comment kubernetes service portals -j KUBE-SERVICES
+-P PREROUTING ACCEPT
+-A OUTPUT -p udp -m udp --dport 53 -m comment --comment kri-53 -j DNAT --to-destination 10.88.0.3:53
+";
+        let rules = stale_kri_rules(listing);
+        assert_eq!(rules.len(), 3, "two tcp kri rules plus one udp kri rule");
+        let expected: Vec<String> = [
+            "-t",
+            "nat",
+            "-D",
+            "PREROUTING",
+            "-d",
+            "0.0.0.0/32",
+            "-p",
+            "tcp",
+            "-m",
+            "tcp",
+            "--dport",
+            "12000",
+            "-m",
+            "comment",
+            "--comment",
+            "kri-80",
+            "-j",
+            "DNAT",
+            "--to-destination",
+            "10.88.0.2:80",
+        ]
+        .into_iter()
+        .map(ToOwned::to_owned)
+        .collect();
+        assert_eq!(
+            rules.first(),
+            Some(&expected),
+            "the first kri rule converts to its delete argv"
+        );
+        assert!(
+            rules.iter().all(|r| r.join(" ").contains("kri-")),
+            "no foreign rule may be deleted"
+        );
     }
 
     /// A host port published without a host IP matches every local
