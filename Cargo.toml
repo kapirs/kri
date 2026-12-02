@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/kri-core", "crates/kri-io", "crates/kri-store"]
+members = ["crates/kri-core", "crates/kri-io", "crates/kri-nri", "crates/kri-store"]
 
 [workspace.package]
 version = "0.1.0"
@@ -71,7 +71,7 @@ server = [
     "dep:hyper-util",
     "dep:tokio-tungstenite",
     "dep:futures-util",
-    "dep:knri",
+    "dep:kri-nri",
     "dep:httparse",
     "dep:http",
     "dep:sha1",
@@ -80,7 +80,7 @@ server = [
 
 [dependencies]
 kri-core = { path = "crates/kri-core" }
-knri = { git = "https://github.com/kapirs/knri.git", optional = true }
+kri-nri = { path = "crates/kri-nri", optional = true }
 kri-io = { path = "crates/kri-io", optional = true }
 jiff = { workspace = true }
 tokio.workspace = true
@@ -109,8 +109,3 @@ workspace = true
 [profile.release]
 opt-level = 2
 strip = true
-
-# knri (from its own repo) depends on kri-core from this repo; unify it
-# with the in-tree crate so there is one KriRuntime/Nri implementation.
-[patch."https://github.com/kapirs/kri.git"]
-kri-core = { path = "crates/kri-core" }

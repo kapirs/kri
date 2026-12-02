@@ -1,0 +1,24 @@
+[package]
+name = "kri-nri"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "NRI plugin support for kri: ttrpc transport, plugin registry and adjustment conversion"
+
+[dependencies]
+kri-core = { path = "../kri-core" }
+async-trait.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+anyhow.workspace = true
+prost = "0.14"
+thiserror = "2"
+
+[build-dependencies]
+prost-build = "0.14"
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

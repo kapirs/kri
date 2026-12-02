@@ -1,7 +1,7 @@
 //! The NRI extension seam: everything [`CriRuntime`](crate::CriRuntime)
 //! needs from a Node Resource Interface integration, expressed in
 //! runtime-native types. The wire protocol and its protobuf live in the
-//! `knri` crate; this module keeps protobuf out of the state machine.
+//! `kri-nri` crate; this module keeps protobuf out of the state machine.
 
 use std::collections::BTreeMap;
 

@@ -39,7 +39,7 @@ impl CriServer {
         let nri: Option<Arc<dyn kri_core::nri::Nri>> = match nri_socket {
             None => None,
             Some(socket) => {
-                let manager = Arc::new(knri::Manager::new());
+                let manager = Arc::new(kri_nri::Manager::new());
                 let listen_socket = socket.clone();
                 // Bind failures must fail startup; serving runs forever.
                 tokio::spawn({
