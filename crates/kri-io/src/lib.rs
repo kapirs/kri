@@ -212,6 +212,16 @@ impl RuntimeIo for LinuxIo {
         rootfs::prepare(image_rootfs, container_dir, readonly).await
     }
 
+    async fn fs_chown(
+        &self,
+        path: &Path,
+        uid: Option<u32>,
+        gid: Option<u32>,
+    ) -> Result<(), IoError> {
+        std::os::unix::fs::chown(path, uid, gid)
+            .map_err(|e| IoError::Failed(format!("chown {}: {e}", path.display())))
+    }
+
     async fn rootfs_release(&self, container_dir: &Path) -> Result<(), IoError> {
         rootfs::release(container_dir).await
     }

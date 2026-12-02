@@ -844,6 +844,7 @@ impl<I: RuntimeIo> CriRuntime<I> {
                 .rootfs_prepare(Path::new(""), &bundle, true)
                 .await
                 .map_err(|e| io_err(&e, "prepare sandbox root"))?;
+            chown_rootfs_for_userns(self.io.as_ref(), &bundle, &spec.uid_mappings).await?;
             let parent = if spec.cgroup_parent.is_empty() {
                 format!("{}/{}", self.cfg.cgroup_parent.trim_end_matches('/'), id)
             } else {
@@ -1136,7 +1137,7 @@ async fn resolve_user(
             .unwrap_or_default();
         for line in passwd.lines() {
             let fields: Vec<&str> = line.split(':').collect();
-            if let (Some(entry_uid), Some(entry_gid)) = (fields.first(), fields.get(3))
+            if let (Some(entry_uid), Some(entry_gid)) = (fields.get(2), fields.get(3))
                 && fields.len() == 7
                 && entry_uid.parse::<i64>().ok() == Some(uid)
                 && let Ok(g) = entry_gid.parse::<i64>()
@@ -1197,6 +1198,31 @@ async fn resolve_user(
 /// `group` entry whose member list names it. A Merge-policy container
 /// adds these to its explicit supplemental groups; a missing account
 /// database simply means no memberships.
+/// Hand the rootfs tree to the user namespace's mapped root: with
+/// container uid 0 mapped to a host uid, the rootfs mountpoint and the
+/// overlay upper/work dirs must be owned by that host uid, or the
+/// runtime cannot create mount targets inside them.
+async fn chown_rootfs_for_userns<I: RuntimeIo>(
+    io: &I,
+    container_dir: &Path,
+    uid_mappings: &[crate::spec::IdMapping],
+) -> Result<(), CriError> {
+    let Some(mapping) = uid_mappings
+        .iter()
+        .find(|m| m.container_id == 0)
+        .or_else(|| uid_mappings.first())
+    else {
+        return Ok(());
+    };
+    let host = mapping.host_id;
+    for dir in ["rootfs", "upper", "work"] {
+        io.fs_chown(&container_dir.join(dir), Some(host), Some(host))
+            .await
+            .map_err(|e| io_err(&e, "chown rootfs for user namespace"))?;
+    }
+    Ok(())
+}
+
 async fn image_groups_of_user(io: &dyn RuntimeIo, rootfs: &Path, uid: u32) -> Vec<i64> {
     let passwd = io
         .fs_read(&rootfs.join("etc/passwd"))
@@ -1442,6 +1468,7 @@ impl<I: RuntimeIo> CriRuntime<I> {
             .rootfs_prepare(&image.rootfs, &bundle, spec.read_only_rootfs)
             .await
             .map_err(|e| io_err(&e, "prepare rootfs"))?;
+        chown_rootfs_for_userns(self.io.as_ref(), &bundle, &spec.uid_mappings).await?;
         self.io
             .log_open(&log)
             .await

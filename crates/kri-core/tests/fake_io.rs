@@ -52,6 +52,9 @@ struct Calls {
     log_opens: Vec<PathBuf>,
 }
 
+/// One `fs_chown` the runtime issued, for assertions.
+type Chown = (PathBuf, Option<u32>, Option<u32>);
+
 #[derive(Default)]
 struct Fake {
     counter: Mutex<u64>,
@@ -63,6 +66,8 @@ struct Fake {
     calls: Mutex<Calls>,
     /// Operation name -> error to return on the next call to it.
     fail_next: Mutex<BTreeMap<&'static str, IoError>>,
+    /// Every `fs_chown` issued, newest last.
+    chowns: Mutex<Vec<Chown>>,
     /// When set, `oci_exec` returns an exec that produces no output and
     /// never exits until signaled.
     hang_exec: Mutex<bool>,
@@ -427,6 +432,20 @@ impl RuntimeIo for FakeIo {
     async fn fs_exists(&self, path: &Path) -> Result<bool, IoError> {
         Ok(self.inner.dirs.lock().unwrap().contains(path)
             || self.inner.files.lock().unwrap().contains_key(path))
+    }
+
+    async fn fs_chown(
+        &self,
+        path: &Path,
+        uid: Option<u32>,
+        gid: Option<u32>,
+    ) -> Result<(), IoError> {
+        self.inner
+            .chowns
+            .lock()
+            .unwrap()
+            .push((path.to_path_buf(), uid, gid));
+        Ok(())
     }
 
     async fn fs_remove(&self, path: &Path) -> Result<(), IoError> {
@@ -2708,5 +2727,84 @@ mod supplemental_groups_tests {
         let (io, cid) = create_with_groups(true).await;
         // Only the explicit 1234 plus the primary group 1000.
         assert_eq!(rendered_gids(&io, &cid), vec![1000, 1234]);
+    }
+}
+
+#[cfg(test)]
+mod userns_rootfs_tests {
+    #![allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing
+    )]
+
+    use super::*;
+    use kri_core::cri::v1;
+    use std::path::PathBuf;
+
+    /// Requirement: in a POD user namespace container uid 0 maps to a
+    /// host uid, and everything the container may write — the rootfs
+    /// mountpoint and the overlay upper/work dirs — must be owned by
+    /// that host uid before the OCI runtime creates mount targets.
+    /// Without the chown the pause process cannot start and the pod
+    /// network attach fails.
+    #[tokio::test]
+    async fn pod_userns_chowns_the_rootfs_tree_to_the_mapped_host_uid() {
+        let io = FakeIo::new();
+        io.add_image(image("registry.test/app:1"));
+        let rt = runtime(&io);
+        let mut config = sandbox_config("userns-root");
+        config
+            .linux
+            .as_mut()
+            .unwrap()
+            .security_context
+            .as_mut()
+            .unwrap()
+            .namespace_options = Some(v1::NamespaceOption {
+            userns_options: Some(v1::UserNamespace {
+                mode: i32::from(v1::NamespaceMode::Pod),
+                uids: vec![v1::IdMapping {
+                    container_id: 0,
+                    host_id: 1000,
+                    length: 100_000,
+                }],
+                gids: vec![v1::IdMapping {
+                    container_id: 0,
+                    host_id: 1000,
+                    length: 100_000,
+                }],
+            }),
+            ..Default::default()
+        });
+        rt.run_pod_sandbox(&v1::RunPodSandboxRequest {
+            config: Some(config),
+            runtime_handler: String::new(),
+        })
+        .await
+        .expect("POD userns pod runs");
+        let chowns = io.inner.chowns.lock().unwrap().clone();
+        for dir in ["rootfs", "upper", "work"] {
+            let hit = chowns.iter().any(|(path, uid, gid)| {
+                path.ends_with(dir) && *uid == Some(1000) && *gid == Some(1000)
+            });
+            assert!(hit, "{dir} must be chowned to the mapped host uid 1000");
+        }
+        // A pod without a user namespace must not be touched.
+        let plain_pod = {
+            let io = FakeIo::new();
+            io.add_image(image("registry.test/app:1"));
+            let rt = runtime(&io);
+            start_pod(&rt, "plain").await;
+            io
+        };
+        let chowns = plain_pod.inner.chowns.lock().unwrap().clone();
+        for (path, _, _) in &chowns {
+            assert!(
+                !path.starts_with(PathBuf::from("/state/pods")),
+                "no userns chown on a plain pod: {path:?}"
+            );
+        }
     }
 }

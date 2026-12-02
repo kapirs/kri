@@ -379,6 +379,17 @@ pub trait RuntimeIo: Debug + Send + Sync + 'static {
         readonly: bool,
     ) -> Result<(), IoError>;
 
+    /// Change the owner of a path (files only, no recursion). A user
+    /// namespace maps container root to a host uid, and everything the
+    /// container may write — rootfs mountpoint, overlay upper and work
+    /// dirs — must be owned by that host uid before creation.
+    async fn fs_chown(
+        &self,
+        path: &Path,
+        uid: Option<u32>,
+        gid: Option<u32>,
+    ) -> Result<(), IoError>;
+
     /// Undo [`RuntimeIo::rootfs_prepare`]. Succeeds when never prepared.
     async fn rootfs_release(&self, container_dir: &Path) -> Result<(), IoError>;
 

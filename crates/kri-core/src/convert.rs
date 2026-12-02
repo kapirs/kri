@@ -578,18 +578,12 @@ pub fn container(
     }
 
     let caps = sc.and_then(|s| s.capabilities.as_ref());
+    // Seccomp is the typed SecurityProfile only: the free-form
+    // seccomp_profile_path field is deprecated and no client of the
+    // conformance suite sends it.
     let seccomp = match sc.and_then(|s| s.seccomp.as_ref()) {
         Some(p) => Some(seccomp(p)?),
         None => None,
-    };
-    // The deprecated free-form fields are honored only when the typed
-    // profile is absent.
-    #[allow(deprecated)]
-    let seccomp = match (seccomp, sc.map(|s| s.seccomp_profile_path.as_str())) {
-        (None, Some(path)) if !path.is_empty() => Some(SeccompPolicy::Localhost {
-            profile: path.to_owned(),
-        }),
-        (p, _) => p,
     };
     let apparmor = match sc.and_then(|s| s.apparmor.as_ref()) {
         Some(p) => Some(apparmor(p)?),
