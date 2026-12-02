@@ -14,6 +14,13 @@ socket, or embedded in-process with no gRPC layer at all.
 | `crates/kri-store` | The OCI image store: registry client with auth + transient-failure retry, platform-aware manifests, content-addressed snapshots. |
 | `src/` | The standalone server: a thin tonic gRPC adapter, the WebSocket streaming endpoints (exec/attach/port-forward), and the `kri` binary. |
 
+NRI plugin support lives in its own repo,
+[kapirs/knri](https://github.com/kapirs/knri), consumed as a git
+dependency. Start the server with `--nri-socket PATH` to serve the
+plugin API (off by default); the failure policy is upstream's default —
+a plugin that times out or disconnects is dropped and the request
+proceeds without it.
+
 ## The state machine and the IO seam
 
 `kri-core::CriRuntime` decides everything — which CRI call is legal in
