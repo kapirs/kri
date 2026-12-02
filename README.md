@@ -65,3 +65,18 @@ is correct — nil and explicit-unconfined containers get no filter.
 
 Resource footprint on qreta-dev, steady state: kri ~15 MB RSS vs
 CRI-O ~51 MB and containerd ~27 MB.
+
+Feature surface beyond the passing baseline: the CRI metrics endpoints
+(descriptors + per-container pod metrics), recursive read-only mounts
+(`rro`), image volumes with subPath and digest echo
+(`Mount.image.image_ref`), user namespaces (POD/NODE modes with the
+single-mapping contract), SupplementalGroupsPolicy (Merge/Strict), and
+AppArmor/OCI seccomp profiles (OCI-pulled profiles are rejected — the
+KEP-6061 pull model has no producer here). Streaming-only RPCs
+(`stream_*`, checkpoint/restore without CRIU) answer `Unimplemented`,
+which clients treat as "not supported" rather than an error.
+
+qreta-dev boots a host-provided kernel (`init=/exe.dev/bin/exe-init`,
+no grub), so enabling AppArmor there requires adding
+`apparmor=1 security=apparmor` to the VM launcher's kernel arguments
+and rebooting — it cannot be turned on from inside the guest.
