@@ -1244,9 +1244,18 @@ async fn chown_rootfs_for_userns<I: RuntimeIo>(
     };
     let host = mapping.host_id;
     for dir in ["rootfs", "upper", "work"] {
-        io.fs_chown(&container_dir.join(dir), Some(host), Some(host))
+        let path = container_dir.join(dir);
+        // Not every bundle carries all three: a sandbox without a
+        // writable overlay layer has no upper/work. Chown what exists.
+        let exists = io
+            .fs_exists(&path)
             .await
             .map_err(|e| io_err(&e, "chown rootfs for user namespace"))?;
+        if exists {
+            io.fs_chown(&path, Some(host), Some(host))
+                .await
+                .map_err(|e| io_err(&e, "chown rootfs for user namespace"))?;
+        }
     }
     Ok(())
 }

@@ -2785,11 +2785,21 @@ mod userns_rootfs_tests {
         .await
         .expect("POD userns pod runs");
         let chowns = io.inner.chowns.lock().unwrap().clone();
+        // Every rootfs-tree dir the bundle actually carries is chowned;
+        // a bundle without a writable layer has no upper/work.
+        let pod_dir = PathBuf::from("/state/pods");
         for dir in ["rootfs", "upper", "work"] {
+            let exists = io
+                .inner
+                .dirs
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|d| d.starts_with(&pod_dir) && d.ends_with(dir));
             let hit = chowns.iter().any(|(path, uid, gid)| {
                 path.ends_with(dir) && *uid == Some(1000) && *gid == Some(1000)
             });
-            assert!(hit, "{dir} must be chowned to the mapped host uid 1000");
+            assert_eq!(exists, hit, "{dir}: chowned iff the bundle has it");
         }
         // A pod without a user namespace must not be touched.
         let plain_pod = {
