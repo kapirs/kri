@@ -765,8 +765,6 @@ dependencies = [
 [[package]]
 name = "k8s-cri"
 version = "0.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "38336fa5b8af894bc512d09dcae6dccf3517c6c79eb64ebd77a4b4ab49d9d47e"
 dependencies = [
  "prost",
  "serde",

@@ -365,6 +365,11 @@ pub trait RuntimeIo: Debug + Send + Sync + 'static {
     /// Remove a file or directory tree. Succeeds when absent.
     async fn fs_remove(&self, path: &Path) -> Result<(), IoError>;
 
+    /// Whether the path exists — file, directory, or symlink. Existence
+    /// checks must not create or follow to content; callers only need
+    /// the boolean.
+    async fn fs_exists(&self, path: &Path) -> Result<bool, IoError>;
+
     /// Make `container_dir/rootfs` usable as a container root: the image
     /// itself when `readonly`, otherwise a writable layer over it.
     async fn rootfs_prepare(

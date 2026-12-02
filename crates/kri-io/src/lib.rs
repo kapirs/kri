@@ -184,6 +184,10 @@ impl RuntimeIo for LinuxIo {
         Ok(names)
     }
 
+    async fn fs_exists(&self, path: &Path) -> Result<bool, IoError> {
+        Ok(tokio::fs::symlink_metadata(path).await.is_ok())
+    }
+
     async fn fs_remove(&self, path: &Path) -> Result<(), IoError> {
         match tokio::fs::symlink_metadata(path).await {
             Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {

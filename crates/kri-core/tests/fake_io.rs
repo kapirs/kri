@@ -424,6 +424,11 @@ impl RuntimeIo for FakeIo {
         Ok(names)
     }
 
+    async fn fs_exists(&self, path: &Path) -> Result<bool, IoError> {
+        Ok(self.inner.dirs.lock().unwrap().contains(path)
+            || self.inner.files.lock().unwrap().contains_key(path))
+    }
+
     async fn fs_remove(&self, path: &Path) -> Result<(), IoError> {
         self.inner.dirs.lock().unwrap().remove(path);
         self.inner
@@ -851,7 +856,7 @@ mod tests {
     #[tokio::test]
     async fn create_container_resolves_image_defaults_and_readonly_rootfs() {
         let io = FakeIo::new();
-        io.add_image(image_record("registry.test/app:1"));
+        io.add_image(image("registry.test/app:1"));
         let rt = runtime(&io);
         let sid = start_pod(&rt, "web").await;
         let err = rt
@@ -921,7 +926,7 @@ mod tests {
     #[tokio::test]
     async fn container_lifecycle_is_enforced() {
         let io = FakeIo::new();
-        io.add_image(image_record("registry.test/app:1"));
+        io.add_image(image("registry.test/app:1"));
         let rt = runtime(&io);
         let sid = start_pod(&rt, "web").await;
         rt.stop_pod_sandbox(&v1::StopPodSandboxRequest {
@@ -941,7 +946,7 @@ mod tests {
         drop(rt);
 
         let io = FakeIo::new();
-        io.add_image(image_record("registry.test/app:1"));
+        io.add_image(image("registry.test/app:1"));
         let rt = runtime(&io);
         let sid = start_pod(&rt, "web2").await;
         let cid = rt
@@ -994,7 +999,7 @@ mod tests {
     #[tokio::test]
     async fn exits_are_observed_and_recorded() {
         let io = FakeIo::new();
-        io.add_image(image_record("registry.test/app:1"));
+        io.add_image(image("registry.test/app:1"));
         let rt = runtime(&io);
         let sid = start_pod(&rt, "web").await;
         let cid = start_container(&rt, &sid).await;
@@ -1027,7 +1032,7 @@ mod tests {
     #[tokio::test]
     async fn stop_container_signals_then_confirms() {
         let io = FakeIo::new();
-        io.add_image(image_record("registry.test/app:1"));
+        io.add_image(image("registry.test/app:1"));
         let rt = runtime(&io);
         let sid = start_pod(&rt, "web").await;
         let cid = start_container(&rt, &sid).await;
@@ -1073,7 +1078,7 @@ mod tests {
     #[tokio::test]
     async fn stop_pod_sandbox_stops_everything() {
         let io = FakeIo::new();
-        io.add_image(image_record("registry.test/app:1"));
+        io.add_image(image("registry.test/app:1"));
         let rt = runtime(&io);
         let sid = start_pod(&rt, "web").await;
         let cid = start_container(&rt, &sid).await;
@@ -1143,7 +1148,7 @@ mod tests {
     #[tokio::test]
     async fn remove_pod_sandbox_removes_everything_and_is_idempotent() {
         let io = FakeIo::new();
-        io.add_image(image_record("registry.test/app:1"));
+        io.add_image(image("registry.test/app:1"));
         let rt = runtime(&io);
         let sid = start_pod(&rt, "web").await;
         let cid = start_container(&rt, &sid).await;
@@ -1173,7 +1178,7 @@ mod tests {
     #[tokio::test]
     async fn container_status_echoes_its_own_attempt() {
         let io = FakeIo::new();
-        io.add_image(image_record("registry.test/app:1"));
+        io.add_image(image("registry.test/app:1"));
         let rt = runtime(&io);
         let sid = start_pod(&rt, "web").await;
         let mut cfg = container_config("app", "registry.test/app:1");
@@ -1207,7 +1212,7 @@ mod tests {
     #[tokio::test]
     async fn log_paths_follow_the_request_and_reopen_rotates() {
         let io = FakeIo::new();
-        io.add_image(image_record("registry.test/app:1"));
+        io.add_image(image("registry.test/app:1"));
         let rt = runtime(&io);
         let sid = start_pod(&rt, "web").await;
         let cid = rt
@@ -1261,7 +1266,7 @@ mod tests {
     #[tokio::test]
     async fn log_without_a_kubelet_path_is_still_absolute() {
         let io = FakeIo::new();
-        io.add_image(image_record("registry.test/app:1"));
+        io.add_image(image("registry.test/app:1"));
         let rt = runtime(&io);
         let _ = start_pod(&rt, "bare").await;
         let mut pod_cfg = sandbox_config("bare2");
@@ -1308,7 +1313,7 @@ mod tests {
     #[tokio::test]
     async fn exec_sync_collects_output_and_exit() {
         let io = FakeIo::new();
-        io.add_image(image_record("registry.test/app:1"));
+        io.add_image(image("registry.test/app:1"));
         let rt = runtime(&io);
         let sid = start_pod(&rt, "web").await;
         let cid = start_container(&rt, &sid).await;
@@ -1354,7 +1359,7 @@ mod tests {
     #[tokio::test]
     async fn exec_sync_timeout_bounds_a_silent_exec() {
         let io = FakeIo::new();
-        io.add_image(image_record("registry.test/app:1"));
+        io.add_image(image("registry.test/app:1"));
         let rt = runtime(&io);
         let sid = start_pod(&rt, "web").await;
         let cid = start_container(&rt, &sid).await;
@@ -1385,7 +1390,7 @@ mod tests {
     #[tokio::test]
     async fn streaming_sessions_are_registered_and_consumed_once() {
         let io = FakeIo::new();
-        io.add_image(image_record("registry.test/app:1"));
+        io.add_image(image("registry.test/app:1"));
         let rt = runtime(&io);
         let sid = start_pod(&rt, "web").await;
         let cid = start_container(&rt, &sid).await;
@@ -1458,7 +1463,7 @@ mod tests {
     #[tokio::test]
     async fn pull_passes_auth_and_platform() {
         let io = FakeIo::new();
-        io.add_image(image_record("registry.test/app:1"));
+        io.add_image(image("registry.test/app:1"));
         let rt = runtime(&io);
         let mut spec = v1::ImageSpec {
             image: "registry.test/app:1".to_owned(),
@@ -1507,7 +1512,7 @@ mod tests {
     #[tokio::test]
     async fn remove_image_refuses_images_in_use() {
         let io = FakeIo::new();
-        io.add_image(image_record("registry.test/app:1"));
+        io.add_image(image("registry.test/app:1"));
         let rt = runtime(&io);
         let sid = start_pod(&rt, "web").await;
         let _cid = start_container(&rt, &sid).await;
@@ -1529,7 +1534,7 @@ mod tests {
     #[tokio::test]
     async fn update_resources_applies_and_persists() {
         let io = FakeIo::new();
-        io.add_image(image_record("registry.test/app:1"));
+        io.add_image(image("registry.test/app:1"));
         let rt = runtime(&io);
         let sid = start_pod(&rt, "web").await;
         let cid = rt
@@ -1598,7 +1603,7 @@ mod tests {
     #[tokio::test]
     async fn list_filters_match_the_cri_filter_semantics() {
         let io = FakeIo::new();
-        io.add_image(image_record("registry.test/app:1"));
+        io.add_image(image("registry.test/app:1"));
         let rt = runtime(&io);
         let sid = start_pod(&rt, "web").await;
         let _cid = start_container(&rt, &sid).await;
@@ -1658,7 +1663,7 @@ mod tests {
     #[tokio::test]
     async fn recover_rebuilds_from_disk_and_the_oci_runtime() {
         let io = FakeIo::new();
-        io.add_image(image_record("registry.test/app:1"));
+        io.add_image(image("registry.test/app:1"));
         let rt = runtime(&io);
         let sid = start_pod(&rt, "web").await;
         let cid = start_container(&rt, &sid).await;
@@ -1713,7 +1718,7 @@ mod tests {
     #[tokio::test]
     async fn recover_reattaches_running_containers() {
         let io = FakeIo::new();
-        io.add_image(image_record("registry.test/app:1"));
+        io.add_image(image("registry.test/app:1"));
         let rt = runtime(&io);
         let sid = start_pod(&rt, "web").await;
         let cid = start_container(&rt, &sid).await;
@@ -1797,7 +1802,7 @@ mod tests {
     #[tokio::test]
     async fn persisted_state_is_complete() {
         let io = FakeIo::new();
-        io.add_image(image_record("registry.test/app:1"));
+        io.add_image(image("registry.test/app:1"));
         let rt = runtime(&io);
         let sid = start_pod(&rt, "web").await;
         let _cid = start_container(&rt, &sid).await;
@@ -1907,6 +1912,8 @@ mod container_seccomp_tests {
                 .as_mut()
                 .unwrap()
                 .seccomp = Some(v1::SecurityProfile {
+                base_profile: None,
+                oci_ref: String::new(),
                 profile_type: profile as i32,
                 localhost_ref: String::new(),
             });
@@ -1929,6 +1936,8 @@ mod container_seccomp_tests {
                 .as_mut()
                 .unwrap()
                 .seccomp = Some(v1::SecurityProfile {
+                base_profile: None,
+                oci_ref: String::new(),
                 profile_type: seccomp as i32,
                 localhost_ref: String::new(),
             });
@@ -2092,5 +2101,613 @@ mod image_user_tests {
             image_status_user(&rt, "img-named").await,
             (0, "www-data".to_owned())
         );
+    }
+}
+
+#[cfg(test)]
+mod metric_tests {
+    use super::*;
+
+    /// Requirement: ListMetricDescriptors declares every metric name the
+    /// runtime answers with, and each descriptor carries non-empty help
+    /// text and at least one label key — clients pair labels by count
+    /// between descriptors and metrics.
+    #[test]
+    fn metric_descriptors_carry_help_and_label_keys() {
+        let rt = runtime(&FakeIo::new());
+        let resp = rt.list_metric_descriptors();
+        assert_ne!(
+            resp.descriptors.len(),
+            0,
+            "the descriptor set must not be empty"
+        );
+        let mut names = BTreeSet::new();
+        for d in &resp.descriptors {
+            assert!(!d.help.is_empty(), "descriptor {} has help", d.name);
+            assert!(!d.label_keys.is_empty(), "descriptor {} has labels", d.name);
+            names.insert(d.name.clone());
+        }
+        // The names the kubelet's stats provider must find, including
+        // the cadvisor legacy set, are all declared.
+        for required in [
+            "container_cpu_usage_seconds_total",
+            "container_memory_working_set_bytes",
+            "container_network_receive_bytes_total",
+            "container_oom_events_total",
+            "container_spec_memory_limit_bytes",
+            "container_start_time_seconds",
+            "container_last_seen",
+        ] {
+            assert!(names.contains(required), "{required} is declared");
+        }
+    }
+
+    /// Requirement: ListPodSandboxMetrics answers every running
+    /// container with exactly the declared metric names, and each
+    /// metric's label_values count equals its descriptor's label_keys
+    /// count — the contract the kubelet validates before reading values.
+    #[tokio::test]
+    async fn pod_metrics_match_descriptors_by_name_and_labels() {
+        let io = FakeIo::new();
+        let rt = runtime(&io);
+        io.add_image(image("registry.test/app:1"));
+        let pod = start_pod(&rt, "metrics-pod").await;
+        let cid = start_container(&rt, &pod).await;
+
+        let descriptors = rt.list_metric_descriptors();
+        let resp = rt.list_pod_sandbox_metrics().await.expect("metrics list");
+        let pod_metrics = resp
+            .pod_metrics
+            .iter()
+            .find(|m| m.pod_sandbox_id == pod)
+            .expect("the ready pod is reported");
+        assert_eq!(pod_metrics.container_metrics.len(), 1);
+        let cm = &pod_metrics.container_metrics[0];
+        assert_eq!(cm.container_id, cid);
+        let declared: BTreeMap<&str, usize> = descriptors
+            .descriptors
+            .iter()
+            .map(|d| (d.name.as_str(), d.label_keys.len()))
+            .collect();
+        let mut answered: BTreeMap<&str, usize> = BTreeMap::new();
+        for m in &cm.metrics {
+            answered
+                .entry(m.name.as_str())
+                .or_insert_with(|| m.label_values.len());
+        }
+        for (name, keys) in &declared {
+            let values = answered
+                .get(name)
+                .unwrap_or_else(|| panic!("metric {name} is answered"));
+            assert_eq!(values, keys, "metric {name} label count matches");
+        }
+        assert_eq!(answered.len(), declared.len());
+    }
+}
+
+#[cfg(test)]
+mod mount_feature_tests {
+    #![allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing
+    )]
+
+    use super::*;
+    use kri_core::cri::v1;
+    use std::path::PathBuf;
+
+    /// Requirement: recursive read-only is only defined for a read-only
+    /// bind over a non-propagating mount tree — ReadOnly: false or a
+    /// HOST_TO_CONTAINER / BIDIRECTIONAL propagation contradict the
+    /// feature and CreateContainer must reject them.
+    async fn rro_mount_error(
+        readonly: bool,
+        propagation: v1::MountPropagation,
+    ) -> Result<String, kri_core::error::CriError> {
+        let io = FakeIo::new();
+        io.add_image(image("registry.test/app:1"));
+        let rt = runtime(&io);
+        let sid = start_pod(&rt, "rro").await;
+        let mut config = container_config("app", "registry.test/app:1");
+        config.mounts = vec![v1::Mount {
+            container_path: "/mnt".to_owned(),
+            host_path: "/tmp/rro-src".to_owned(),
+            readonly,
+            propagation: i32::from(propagation),
+            recursive_read_only: true,
+            ..Default::default()
+        }];
+        rt.create_container(&v1::CreateContainerRequest {
+            pod_sandbox_id: sid,
+            config: Some(config),
+            sandbox_config: None,
+        })
+        .await
+        .map(|r| r.container_id)
+    }
+
+    #[tokio::test]
+    async fn rro_mount_with_readonly_false_is_rejected() {
+        let err = rro_mount_error(false, v1::MountPropagation::PropagationPrivate)
+            .await
+            .expect_err("writable rro must be rejected");
+        assert_eq!(err.code, kri_core::error::Code::InvalidArgument);
+    }
+
+    #[tokio::test]
+    async fn rro_mount_with_propagation_is_rejected() {
+        for propagation in [
+            v1::MountPropagation::PropagationHostToContainer,
+            v1::MountPropagation::PropagationBidirectional,
+        ] {
+            let err = rro_mount_error(true, propagation)
+                .await
+                .expect_err("propagating rro must be rejected");
+            assert_eq!(err.code, kri_core::error::Code::InvalidArgument);
+        }
+    }
+
+    /// Requirement: an accepted recursive read-only mount is rendered as
+    /// the OCI `rro` option so the kernel applies read-only to the whole
+    /// mounted subtree (5.12+), not just the top directory.
+    #[tokio::test]
+    async fn rro_mount_renders_the_rro_option() {
+        let io = FakeIo::new();
+        io.add_image(image("registry.test/app:1"));
+        let rt = runtime(&io);
+        let sid = start_pod(&rt, "rro-render").await;
+        let mut config = container_config("app", "registry.test/app:1");
+        config.mounts = vec![v1::Mount {
+            container_path: "/mnt".to_owned(),
+            host_path: "/tmp/rro-src".to_owned(),
+            readonly: true,
+            recursive_read_only: true,
+            ..Default::default()
+        }];
+        let cid = rt
+            .create_container(&v1::CreateContainerRequest {
+                pod_sandbox_id: sid,
+                config: Some(config),
+                sandbox_config: None,
+            })
+            .await
+            .unwrap()
+            .container_id;
+        let files = io.inner.files.lock().unwrap();
+        let raw = files
+            .get(&PathBuf::from(format!(
+                "/state/containers/{cid}/bundle/config.json"
+            )))
+            .expect("bundle config written");
+        let parsed: serde_json::Value = serde_json::from_slice(raw).unwrap();
+        let mnt = parsed["mounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["destination"] == "/mnt")
+            .expect("mount rendered");
+        let opts = mnt["options"].as_array().unwrap();
+        assert!(
+            opts.iter().any(|o| o == "rro"),
+            "mount options must contain rro: {opts:?}"
+        );
+        assert!(!opts.iter().any(|o| o == "ro"), "rro subsumes ro");
+    }
+
+    /// Requirement: Status declares the features the runtime supports so
+    /// clients gate on them — SupplementalGroupsPolicy, and on the
+    /// default handler recursive read-only mounts and user namespaces.
+    #[test]
+    fn status_declares_supported_features() {
+        let resp = runtime(&FakeIo::new()).status();
+        assert!(
+            resp.features
+                .as_ref()
+                .is_some_and(|f| f.supplemental_groups_policy),
+            "supplemental_groups_policy must be declared"
+        );
+        let handler = resp
+            .runtime_handlers
+            .iter()
+            .find(|h| h.name.is_empty())
+            .expect("default handler declared");
+        let f = handler.features.as_ref().expect("handler features");
+        assert!(f.recursive_read_only_mounts);
+        assert!(f.user_namespaces);
+    }
+}
+
+#[cfg(test)]
+mod image_volume_tests {
+    #![allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing
+    )]
+
+    use super::*;
+    use kri_core::cri::v1;
+    use std::path::PathBuf;
+
+    /// Requirement: an image volume bind-mounts the named image's
+    /// rootfs read-only into the container (KEP-5365); `image_sub_path`
+    /// mounts that subdirectory instead of the whole rootfs, and a
+    /// subPath that does not exist in the image is a configuration
+    /// error.
+    async fn create_with_image_volume(
+        sub_path: &str,
+    ) -> Result<(FakeIo, CriRuntime<FakeIo>, String), kri_core::error::CriError> {
+        let io = FakeIo::new();
+        let mut img = image("registry.test/vol:1");
+        img.rootfs = PathBuf::from("/store/vol/rootfs");
+        io.inner
+            .dirs
+            .lock()
+            .unwrap()
+            .insert(PathBuf::from("/store/vol/rootfs/etc"));
+        io.add_image(img);
+        let rt = runtime(&io);
+        let sid = start_pod(&rt, "iv").await;
+        let mut config = container_config("app", "registry.test/vol:1");
+        config.mounts = vec![v1::Mount {
+            container_path: "/data".to_owned(),
+            readonly: true,
+            image: Some(v1::ImageSpec {
+                image: "registry.test/vol:1".to_owned(),
+                ..Default::default()
+            }),
+            image_sub_path: sub_path.to_owned(),
+            ..Default::default()
+        }];
+        let cid = rt
+            .create_container(&v1::CreateContainerRequest {
+                pod_sandbox_id: sid,
+                config: Some(config),
+                sandbox_config: None,
+            })
+            .await?
+            .container_id;
+        Ok((io, rt, cid))
+    }
+
+    #[tokio::test]
+    async fn image_volume_sub_path_mounts_the_subdirectory() {
+        let (io, _, cid) = create_with_image_volume("etc")
+            .await
+            .expect("subPath volume accepted");
+        // The rendered bundle names the host path the mount sources
+        // from; that is where the subPath resolution lands.
+        let files = io.inner.files.lock().unwrap();
+        let raw = files
+            .get(&PathBuf::from(format!(
+                "/state/containers/{cid}/bundle/config.json"
+            )))
+            .expect("bundle config written");
+        let parsed: serde_json::Value = serde_json::from_slice(raw).unwrap();
+        let mnt = parsed["mounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["destination"] == "/data")
+            .expect("volume mount rendered");
+        let source = mnt["source"].as_str().expect("source");
+        assert!(
+            source.ends_with("/etc"),
+            "host path must be the subPath dir: {source}"
+        );
+        let opts = mnt["options"].as_array().unwrap();
+        assert!(
+            opts.iter().any(|o| o == "ro"),
+            "image volumes are read-only: {opts:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn image_volume_missing_sub_path_is_rejected() {
+        let err = create_with_image_volume("missing-dir")
+            .await
+            .expect_err("missing subPath must be rejected");
+        assert_eq!(err.code, kri_core::error::Code::InvalidArgument);
+    }
+
+    /// Requirement: ContainerStatus.mounts echoes the resolved image id
+    /// in Mount.image.image_ref — whatever PullImage returned for the
+    /// named image (KEP-5365 digest reporting).
+    #[tokio::test]
+    async fn container_status_reports_image_volume_ref() {
+        let (_, rt, cid) = create_with_image_volume("etc")
+            .await
+            .expect("subPath volume accepted");
+        let status = rt
+            .container_status(&v1::ContainerStatusRequest {
+                container_id: cid,
+                verbose: false,
+            })
+            .await
+            .unwrap()
+            .status
+            .unwrap();
+        let mnt = status
+            .mounts
+            .iter()
+            .find(|m| m.container_path == "/data")
+            .expect("volume in status");
+        let image = mnt.image.as_ref().expect("image echoed");
+        assert_eq!(image.image, "registry.test/vol:1");
+        assert_eq!(image.image_ref, "sha256:registry.test/vol:1");
+    }
+}
+
+#[cfg(test)]
+mod userns_tests {
+    #![allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing
+    )]
+
+    use super::*;
+    use kri_core::cri::v1;
+    use std::path::PathBuf;
+
+    fn pod_userns(mode: v1::NamespaceMode, mappings: Vec<v1::IdMapping>) -> v1::PodSandboxConfig {
+        let mut config = sandbox_config("userns");
+        config
+            .linux
+            .as_mut()
+            .unwrap()
+            .security_context
+            .as_mut()
+            .unwrap()
+            .namespace_options = Some(v1::NamespaceOption {
+            userns_options: Some(v1::UserNamespace {
+                mode: i32::from(mode),
+                uids: mappings.clone(),
+                gids: mappings,
+            }),
+            ..Default::default()
+        });
+        config
+    }
+
+    fn pause_bundle_config(io: &FakeIo, sid: &str) -> serde_json::Value {
+        let files = io.inner.files.lock().unwrap();
+        let raw = files
+            .get(&PathBuf::from(format!(
+                "/state/pods/{sid}/sandbox-bundle/config.json"
+            )))
+            .expect("pause bundle written");
+        serde_json::from_slice(raw).unwrap()
+    }
+
+    fn mapping(container_id: u32, host_id: u32, length: u32) -> v1::IdMapping {
+        v1::IdMapping {
+            container_id,
+            host_id,
+            length,
+        }
+    }
+
+    /// Requirement: a POD user namespace is created from exactly one UID
+    /// and one GID mapping whose container range starts at 0 — a
+    /// container whose root is unmapped cannot run anything, and more
+    /// than one mapping has no pod meaning.
+    #[tokio::test]
+    async fn pod_userns_rejects_bad_mappings() {
+        for bad in [
+            vec![mapping(0, 1000, 100_000), mapping(0, 2000, 100_000)],
+            vec![mapping(1, 1000, 100_000)],
+            Vec::new(),
+        ] {
+            let io = FakeIo::new();
+            io.add_image(image("registry.test/app:1"));
+            let rt = runtime(&io);
+            let err = rt
+                .run_pod_sandbox(&v1::RunPodSandboxRequest {
+                    config: Some(pod_userns(v1::NamespaceMode::Pod, bad)),
+                    runtime_handler: String::new(),
+                })
+                .await
+                .expect_err("bad mapping must be rejected");
+            assert_eq!(err.code, kri_core::error::Code::InvalidArgument);
+        }
+    }
+
+    /// Requirement: CONTAINER and TARGET have no sandbox or container
+    /// meaning for user namespaces — both must be rejected.
+    #[tokio::test]
+    async fn userns_container_and_target_modes_are_rejected() {
+        for mode in [v1::NamespaceMode::Container, v1::NamespaceMode::Target] {
+            let io = FakeIo::new();
+            io.add_image(image("registry.test/app:1"));
+            let rt = runtime(&io);
+            let err = rt
+                .run_pod_sandbox(&v1::RunPodSandboxRequest {
+                    config: Some(pod_userns(mode, vec![mapping(0, 1000, 100_000)])),
+                    runtime_handler: String::new(),
+                })
+                .await
+                .expect_err("unsupported userns mode must be rejected");
+            assert_eq!(err.code, kri_core::error::Code::InvalidArgument);
+        }
+    }
+
+    /// Requirement: NODE keeps the host's user namespace — the pause
+    /// bundle carries no user namespace of its own and no id mappings.
+    #[tokio::test]
+    async fn userns_node_mode_keeps_the_host_user_namespace() {
+        let io = FakeIo::new();
+        io.add_image(image("registry.test/app:1"));
+        let rt = runtime(&io);
+        let sid = rt
+            .run_pod_sandbox(&v1::RunPodSandboxRequest {
+                config: Some(pod_userns(v1::NamespaceMode::Node, Vec::new())),
+                runtime_handler: String::new(),
+            })
+            .await
+            .expect("NODE userns pod runs")
+            .pod_sandbox_id;
+        let parsed = pause_bundle_config(&io, &sid);
+        let namespaces = parsed["linux"]["namespaces"].as_array().unwrap();
+        assert!(
+            !namespaces.iter().any(|ns| ns["type"] == "user"),
+            "NODE mode must not create a user namespace: {namespaces:?}"
+        );
+        assert!(parsed["linux"].get("uidMappings").is_none());
+    }
+
+    /// Requirement: POD creates the user namespace on the pause process
+    /// from the request's single mapping, and a container in the pod
+    /// joins that namespace rather than creating its own.
+    #[tokio::test]
+    async fn pod_userns_creates_pause_namespace_and_container_joins() {
+        let io = FakeIo::new();
+        io.add_image(image("registry.test/app:1"));
+        let rt = runtime(&io);
+        let sid = rt
+            .run_pod_sandbox(&v1::RunPodSandboxRequest {
+                config: Some(pod_userns(
+                    v1::NamespaceMode::Pod,
+                    vec![mapping(0, 1000, 100_000)],
+                )),
+                runtime_handler: String::new(),
+            })
+            .await
+            .expect("POD userns pod runs")
+            .pod_sandbox_id;
+        let cid = start_container(&rt, &sid).await;
+        let pause = pause_bundle_config(&io, &sid);
+        let namespaces = pause["linux"]["namespaces"].as_array().unwrap();
+        assert!(namespaces.iter().any(|ns| ns["type"] == "user"));
+        let uids = pause["linux"]["uidMappings"].as_array().unwrap();
+        assert_eq!(
+            [
+                uids[0]["containerID"].as_u64(),
+                uids[0]["hostID"].as_u64(),
+                uids[0]["size"].as_u64()
+            ],
+            [Some(0), Some(1000), Some(100_000)]
+        );
+        let files = io.inner.files.lock().unwrap();
+        let raw = files
+            .get(&PathBuf::from(format!(
+                "/state/containers/{cid}/bundle/config.json"
+            )))
+            .expect("container bundle written");
+        let container: serde_json::Value = serde_json::from_slice(raw).unwrap();
+        let namespaces = container["linux"]["namespaces"].as_array().unwrap();
+        let user = namespaces
+            .iter()
+            .find(|ns| ns["type"] == "user")
+            .expect("container joins the pod user namespace");
+        assert!(
+            user["path"]
+                .as_str()
+                .is_some_and(|p| p.ends_with("/ns/user")),
+            "the user namespace entry must join via path: {user}"
+        );
+        assert!(container["linux"].get("uidMappings").is_none());
+        let _ = PathBuf::new();
+    }
+}
+
+#[cfg(test)]
+mod supplemental_groups_tests {
+    #![allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing
+    )]
+
+    use super::*;
+    use kri_core::cri::v1;
+    use std::path::PathBuf;
+
+    /// Seed the image account database with user `appuser` (uid 1000,
+    /// primary group 1000) who belongs to image group 5000.
+    fn image_with_group_database(io: &FakeIo) {
+        let mut img = image("registry.test/groupy:1");
+        img.config.user = "1000".to_owned();
+        img.rootfs = PathBuf::from("/store/groupy/rootfs");
+        io.inner.files.lock().unwrap().insert(
+            PathBuf::from("/store/groupy/rootfs/etc/passwd"),
+            b"root:x:0:0:root:/root:/bin/sh\nappuser:x:1000:1000::/home/appuser:/bin/sh\n".to_vec(),
+        );
+        io.inner.files.lock().unwrap().insert(
+            PathBuf::from("/store/groupy/rootfs/etc/group"),
+            b"root:x:0:\nappuser:x:1000:\nimagegroup:x:5000:appuser\nother:x:6000:someone\n"
+                .to_vec(),
+        );
+        io.add_image(img);
+    }
+
+    async fn create_with_groups(strict: bool) -> (FakeIo, String) {
+        let io = FakeIo::new();
+        image_with_group_database(&io);
+        let rt = runtime(&io);
+        let sid = start_pod(&rt, "sgp").await;
+        let mut config = container_config("app", "registry.test/groupy:1");
+        let sc = config
+            .linux
+            .as_mut()
+            .unwrap()
+            .security_context
+            .as_mut()
+            .unwrap();
+        sc.run_as_user = Some(v1::Int64Value { value: 1000 });
+        sc.run_as_group = Some(v1::Int64Value { value: 1000 });
+        sc.supplemental_groups = vec![1234];
+        if strict {
+            sc.supplemental_groups_policy = i32::from(v1::SupplementalGroupsPolicy::Strict);
+        }
+        let cid = rt
+            .create_container(&v1::CreateContainerRequest {
+                pod_sandbox_id: sid,
+                config: Some(config),
+                sandbox_config: None,
+            })
+            .await
+            .expect("container created")
+            .container_id;
+        (io, cid)
+    }
+
+    fn rendered_gids(io: &FakeIo, cid: &str) -> Vec<u64> {
+        let files = io.inner.files.lock().unwrap();
+        let raw = files
+            .get(&PathBuf::from(format!(
+                "/state/containers/{cid}/bundle/config.json"
+            )))
+            .expect("bundle config written");
+        let parsed: serde_json::Value = serde_json::from_slice(raw).unwrap();
+        parsed["process"]["user"]["additionalGids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_u64().unwrap())
+            .collect()
+    }
+
+    /// Requirement: Merge policy (the default) adds the image's own
+    /// group memberships of the primary user to the explicit
+    /// supplemental groups — the kubelet's documented default so an
+    /// image-defined group is not silently dropped.
+    #[tokio::test]
+    async fn merge_policy_adds_image_groups() {
+        let (io, cid) = create_with_groups(false).await;
+        assert_eq!(rendered_gids(&io, &cid), vec![1234, 5000]);
+    }
+
+    /// Requirement: Strict policy renders exactly the explicit
+    /// supplemental groups — image memberships are dropped.
+    #[tokio::test]
+    async fn strict_policy_drops_image_groups() {
+        let (io, cid) = create_with_groups(true).await;
+        assert_eq!(rendered_gids(&io, &cid), vec![1234]);
     }
 }

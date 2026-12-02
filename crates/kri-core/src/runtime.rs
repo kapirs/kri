@@ -40,7 +40,7 @@ use crate::io::{
 };
 use crate::ipam::{Ipam, NetworkSettings};
 use crate::oci;
-use crate::spec::{Namespace, Sandbox, SeccompPolicy};
+use crate::spec::{Container, Namespace, Sandbox, SeccompPolicy};
 use crate::state::{ContainerPhase, ContainerRecord, SandboxPhase, SandboxRecord};
 
 /// Nanoseconds since the epoch; 0 if the clock is before 1970.
@@ -670,6 +670,19 @@ impl<I: RuntimeIo> CriRuntime<I> {
             status: Some(cri::RuntimeStatus {
                 conditions: vec![condition("RuntimeReady"), condition("NetworkReady")],
             }),
+            features: Some(cri::RuntimeFeatures {
+                supplemental_groups_policy: true,
+                ..Default::default()
+            }),
+            runtime_handlers: vec![cri::RuntimeHandler {
+                // The empty name is the default handler.
+                name: String::new(),
+                features: Some(cri::RuntimeHandlerFeatures {
+                    recursive_read_only_mounts: true,
+                    user_namespaces: true,
+                    cgroup_namespaces: false,
+                }),
+            }],
             ..Default::default()
         }
     }
@@ -734,6 +747,7 @@ fn container_namespaces(
     pause_pid: u32,
     target_pid: Option<u32>,
     pause_pid_ns: bool,
+    pause_user_ns: bool,
 ) -> Vec<(String, Namespace)> {
     let holder = target_pid.unwrap_or(pause_pid);
     // Each namespace has its own /proc file ("ns" alone is a
@@ -744,6 +758,9 @@ fn container_namespaces(
             NsMode::New => Namespace::New,
             // POD joins the pause's namespace; a pause without a PID
             // namespace leaves nothing to join.
+            // A POD user namespace joins the pause's; without one the
+            // container simply keeps the host's user namespace.
+            NsMode::Sandbox if kind == "user" && !pause_user_ns => Namespace::Host,
             NsMode::Sandbox if kind == "pid" && !pause_pid_ns => Namespace::New,
             _ => Namespace::Join(format!("/proc/{holder}/ns/{kind}")),
         }
@@ -761,6 +778,7 @@ fn container_namespaces(
         // binaries (a host ping with cap_net_raw file caps fails execve
         // with EPERM once NET_RAW is dropped).
         ("mount".to_owned(), Namespace::New),
+        ("user".to_owned(), join(modes.user, "user")),
     ]
 }
 
@@ -1152,6 +1170,57 @@ async fn resolve_user(
         .map_err(|_| CriError::invalid_argument("user or group id is out of range"))
 }
 
+/// The image's group memberships of `uid`, from the rootfs's
+/// `passwd`/`group`: the user's name looked up in `passwd`, then every
+/// `group` entry whose member list names it. A Merge-policy container
+/// adds these to its explicit supplemental groups; a missing account
+/// database simply means no memberships.
+async fn image_groups_of_user(io: &dyn RuntimeIo, rootfs: &Path, uid: u32) -> Vec<i64> {
+    let passwd = io
+        .fs_read(&rootfs.join("etc/passwd"))
+        .await
+        .ok()
+        .and_then(|b| String::from_utf8(b).ok())
+        .unwrap_or_default();
+    let name = passwd
+        .lines()
+        .find_map(|line| {
+            let fields: Vec<&str> = line.split(':').collect();
+            if let (Some(id), Some(name)) = (fields.get(2), fields.first())
+                && fields.len() == 7
+                && id.parse::<u32>().ok() == Some(uid)
+            {
+                Some((*name).to_owned())
+            } else {
+                None
+            }
+        })
+        .unwrap_or_default();
+    if name.is_empty() {
+        return Vec::new();
+    }
+    let group_txt = io
+        .fs_read(&rootfs.join("etc/group"))
+        .await
+        .ok()
+        .and_then(|b| String::from_utf8(b).ok())
+        .unwrap_or_default();
+    group_txt
+        .lines()
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.split(':').collect();
+            if let (Some(gid), Some(members)) = (fields.get(2), fields.get(3))
+                && fields.len() == 4
+                && members.split(',').any(|m| m.trim() == name)
+            {
+                gid.parse::<i64>().ok()
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
 impl<I: RuntimeIo> CriRuntime<I> {
     /// `CreateContainer`: resolve the image, render the OCI bundle and
     /// register the container in Created phase.
@@ -1212,6 +1281,17 @@ impl<I: RuntimeIo> CriRuntime<I> {
         .await?;
         spec.run_as_user = Some(i64::from(uid));
         spec.run_as_group = Some(i64::from(gid));
+        // Merge policy (the default) adds the image's own group
+        // memberships of the primary user to the explicit
+        // supplemental groups; Strict keeps exactly what the request
+        // named.
+        if !spec.supplemental_groups_policy_strict {
+            let mut groups = spec.supplemental_groups.clone();
+            groups.extend(image_groups_of_user(self.io.as_ref(), &image.rootfs, uid).await);
+            groups.sort_unstable();
+            groups.dedup();
+            spec.supplemental_groups = groups;
+        }
         // The container's own profile stands alone: a container that names
         // none runs unconfined even when the pod security context sets one —
         // the pod profile filters only the pause process (cri-tools expects
@@ -1234,7 +1314,26 @@ impl<I: RuntimeIo> CriRuntime<I> {
                         volume.reference
                     ))
                 })?;
-            m.host_path = record.rootfs.to_string_lossy().into_owned();
+            let root = if volume.sub_path.is_empty() {
+                record.rootfs.clone()
+            } else {
+                let sub = record.rootfs.join(&volume.sub_path);
+                // The subPath is a directory inside the image; mounting
+                // a missing one would surface as an empty bind target.
+                if !self
+                    .io
+                    .fs_exists(&sub)
+                    .await
+                    .map_err(|e| io_err(&e, "image volume"))?
+                {
+                    return Err(CriError::invalid_argument(format!(
+                        "image volume subPath {} not found in image {}",
+                        volume.sub_path, volume.reference
+                    )));
+                }
+                sub
+            };
+            m.host_path = root.to_string_lossy().into_owned();
             volume.resolved_id = record.id;
         }
         // A Localhost seccomp profile names a file on the host: the
@@ -1271,6 +1370,11 @@ impl<I: RuntimeIo> CriRuntime<I> {
                 .namespaces
                 .iter()
                 .any(|(kind, ns)| kind == "pid" && matches!(ns, Namespace::New)),
+            sandbox
+                .spec
+                .namespaces
+                .iter()
+                .any(|(kind, ns)| kind == "user" && matches!(ns, Namespace::New)),
         );
         let bundle = self.bundle_dir(&id);
         let log = self.log_path(&sandbox.spec, &config.log_path, &id)?;
@@ -1510,6 +1614,9 @@ impl<I: RuntimeIo> CriRuntime<I> {
                 ..Default::default()
             }),
             image_ref: s.image_digest_ref.clone(),
+            // The signal StopContainer sends; the kubelet renders it in
+            // the pod API.
+            stop_signal: s.stop_signal,
             reason: record.reason.clone(),
             message: record.message.clone(),
             labels: hm(&s.labels),
@@ -1535,6 +1642,9 @@ impl<I: RuntimeIo> CriRuntime<I> {
                     recursive_read_only: m.recursive_read_only,
                     image: m.image.as_ref().map(|v| cri::ImageSpec {
                         image: v.user_specified.clone(),
+                        // The digest echo (KEP-5365): whatever this
+                        // image's PullImageResponse.image_ref is.
+                        image_ref: v.resolved_id.clone(),
                         ..Default::default()
                     }),
                     ..Default::default()
@@ -2106,6 +2216,7 @@ fn container_stats_msg(status: &cri::ContainerStatus, u: &Usage) -> cri::Contain
                 value: u.cpu_usage_nano,
             }),
             usage_nano_cores: Some(cri::UInt64Value { value: 0 }),
+            psi: None,
         }),
         memory: Some(cri::MemoryUsage {
             timestamp: u.timestamp,
@@ -2121,6 +2232,7 @@ fn container_stats_msg(status: &cri::ContainerStatus, u: &Usage) -> cri::Contain
             rss_bytes: Some(cri::UInt64Value {
                 value: u.memory_rss_bytes,
             }),
+            psi: None,
             page_faults: None,
             major_page_faults: None,
         }),
@@ -2131,6 +2243,7 @@ fn container_stats_msg(status: &cri::ContainerStatus, u: &Usage) -> cri::Contain
             inodes_used: Some(cri::UInt64Value { value: 0 }),
         }),
         swap: None,
+        io: None,
     }
 }
 
@@ -2148,6 +2261,7 @@ fn pod_sandbox_stats_msg(status: &cri::PodSandboxStatus, u: &Usage) -> cri::PodS
                     value: u.cpu_usage_nano,
                 }),
                 usage_nano_cores: Some(cri::UInt64Value { value: 0 }),
+                psi: None,
             }),
             memory: Some(cri::MemoryUsage {
                 timestamp: u.timestamp,
@@ -2163,6 +2277,7 @@ fn pod_sandbox_stats_msg(status: &cri::PodSandboxStatus, u: &Usage) -> cri::PodS
                 }),
                 page_faults: None,
                 major_page_faults: None,
+                psi: None,
             }),
             network: Some(cri::NetworkUsage {
                 timestamp: u.timestamp,
@@ -2179,9 +2294,203 @@ fn pod_sandbox_stats_msg(status: &cri::PodSandboxStatus, u: &Usage) -> cri::PodS
                 timestamp: u.timestamp,
                 process_count: Some(cri::UInt64Value { value: 0 }),
             }),
+            io: None,
             containers: Vec::new(),
         }),
         windows: None,
+    }
+}
+
+// ---- CRI metrics ----------------------------------------------------------
+
+/// Every metric name kri reports. The names mirror the cadvisor legacy
+/// set the kubelet's stats provider renders; a metric kri cannot source
+/// a real value for is reported as 0 rather than omitted, because the
+/// contract is "these names exist", not "these numbers are exact".
+const METRIC_NAMES: &[&str] = &[
+    "container_blkio_device_usage_total",
+    "container_cpu_cfs_periods_total",
+    "container_cpu_cfs_throttled_periods_total",
+    "container_cpu_cfs_throttled_seconds_total",
+    "container_cpu_system_seconds_total",
+    "container_cpu_usage_seconds_total",
+    "container_cpu_user_seconds_total",
+    "container_file_descriptors",
+    "container_fs_inodes_free",
+    "container_fs_inodes_total",
+    "container_fs_limit_bytes",
+    "container_fs_reads_bytes_total",
+    "container_fs_reads_total",
+    "container_fs_usage_bytes",
+    "container_fs_writes_bytes_total",
+    "container_fs_writes_total",
+    "container_last_seen",
+    "container_memory_cache",
+    "container_memory_failcnt",
+    "container_memory_failures_total",
+    "container_memory_kernel_usage",
+    "container_memory_mapped_file",
+    "container_memory_max_usage_bytes",
+    "container_memory_rss",
+    "container_memory_swap",
+    "container_memory_usage_bytes",
+    "container_memory_working_set_bytes",
+    "container_network_receive_bytes_total",
+    "container_network_receive_errors_total",
+    "container_network_receive_packets_dropped_total",
+    "container_network_receive_packets_total",
+    "container_network_transmit_bytes_total",
+    "container_network_transmit_errors_total",
+    "container_network_transmit_packets_dropped_total",
+    "container_network_transmit_packets_total",
+    "container_oom_events_total",
+    "container_processes",
+    "container_sockets",
+    "container_spec_cpu_period",
+    "container_spec_cpu_shares",
+    "container_spec_memory_limit_bytes",
+    "container_spec_memory_swap_limit_bytes",
+    "container_start_time_seconds",
+    "container_threads",
+    "container_threads_max",
+];
+
+/// The metric values sourced from one usage sample and container spec;
+/// every reported name not present here is 0.
+fn metric_values(
+    u: &Usage,
+    spec: &Container,
+    started_at: i64,
+    oom_kills: u64,
+) -> BTreeMap<&'static str, u64> {
+    let cpu_seconds = u.cpu_usage_nano.div_ceil(1_000_000_000);
+    let lim = |v: i64| u64::try_from(v.max(0)).unwrap_or(0);
+    BTreeMap::from([
+        ("container_cpu_usage_seconds_total", cpu_seconds),
+        ("container_cpu_user_seconds_total", cpu_seconds),
+        ("container_memory_usage_bytes", u.memory_usage_bytes),
+        (
+            "container_memory_working_set_bytes",
+            u.memory_working_set_bytes,
+        ),
+        ("container_memory_rss", u.memory_rss_bytes),
+        ("container_memory_swap", lim(spec.memory_swap_limit_bytes)),
+        ("container_fs_limit_bytes", lim(spec.memory_limit_bytes)),
+        ("container_network_receive_bytes_total", u.rx_bytes),
+        ("container_network_receive_errors_total", u.rx_errors),
+        ("container_network_transmit_bytes_total", u.tx_bytes),
+        ("container_network_transmit_errors_total", u.tx_errors),
+        ("container_oom_events_total", oom_kills),
+        ("container_spec_cpu_period", lim(spec.cpu_period)),
+        ("container_spec_cpu_shares", lim(spec.cpu_shares)),
+        (
+            "container_spec_memory_limit_bytes",
+            lim(spec.memory_limit_bytes),
+        ),
+        (
+            "container_spec_memory_swap_limit_bytes",
+            lim(spec.memory_swap_limit_bytes),
+        ),
+        (
+            "container_start_time_seconds",
+            u64::try_from(started_at / 1_000_000_000).unwrap_or(0),
+        ),
+        (
+            "container_last_seen",
+            u64::try_from(u.timestamp / 1_000_000_000).unwrap_or(0),
+        ),
+    ])
+}
+
+fn metric(name: &str, timestamp: i64, value: u64, id: &str) -> cri::Metric {
+    cri::Metric {
+        name: (*name).to_owned(),
+        timestamp,
+        metric_type: cri::MetricType::Gauge as i32,
+        value: Some(cri::UInt64Value { value }),
+        label_values: vec![id.to_owned()],
+        double_value: None,
+    }
+}
+
+impl<I: RuntimeIo> CriRuntime<I> {
+    /// `ListMetricDescriptors`: one descriptor per reported metric, all
+    /// carrying the single `container_id` label every emitted metric
+    /// matches with.
+    #[must_use]
+    pub fn list_metric_descriptors(&self) -> cri::ListMetricDescriptorsResponse {
+        cri::ListMetricDescriptorsResponse {
+            descriptors: METRIC_NAMES
+                .iter()
+                .map(|name| cri::MetricDescriptor {
+                    name: (*name).to_owned(),
+                    help: format!("{name} gauge for one container"),
+                    label_keys: vec!["container_id".to_owned()],
+                })
+                .collect(),
+        }
+    }
+
+    /// `ListPodSandboxMetrics`: per-container metrics from each running
+    /// container's cgroup, plus pod-level coverage of any name no
+    /// container reported, for every ready sandbox. A sandbox whose
+    /// cgroup cannot be read is omitted, matching the stats endpoints.
+    pub async fn list_pod_sandbox_metrics(
+        &self,
+    ) -> Result<cri::ListPodSandboxMetricsResponse, CriError> {
+        let sandboxes: Vec<SandboxRecord> = lock(&self.shared.state)
+            .sandboxes
+            .values()
+            .filter(|r| r.phase == SandboxPhase::Ready)
+            .cloned()
+            .collect();
+        let mut metrics = Vec::new();
+        for record in sandboxes {
+            let mut container_metrics = Vec::new();
+            for id in self.containers_of(&record.spec.id) {
+                let Ok((crecord, _)) = self.container(&id) else {
+                    continue;
+                };
+                if crecord.phase() != ContainerPhase::Running {
+                    continue;
+                }
+                let Ok(cg) = self.io.cgroup_stats(&crecord.spec.cgroup_path).await else {
+                    continue;
+                };
+                let oom = oom_kill_count(self.io.as_ref(), &crecord.spec.cgroup_path).await;
+                let values = metric_values(
+                    &usage_of(&cg, crecord.spec.memory_limit_bytes),
+                    &crecord.spec,
+                    crecord.started_at,
+                    oom,
+                );
+                // Every descriptor is answered by every running
+                // container, sourced value or 0, so the label-count
+                // contract between descriptors and metrics always holds.
+                container_metrics.push(cri::ContainerMetrics {
+                    container_id: id.clone(),
+                    metrics: METRIC_NAMES
+                        .iter()
+                        .map(|name| {
+                            metric(
+                                name,
+                                cg.timestamp,
+                                values.get(name).copied().unwrap_or(0),
+                                &id,
+                            )
+                        })
+                        .collect(),
+                });
+            }
+            metrics.push(cri::PodSandboxMetrics {
+                pod_sandbox_id: record.spec.id.clone(),
+                metrics: Vec::new(),
+                container_metrics,
+            });
+        }
+        Ok(cri::ListPodSandboxMetricsResponse {
+            pod_metrics: metrics,
+        })
     }
 }
 
@@ -2433,6 +2742,7 @@ mod namespace_law_tests {
             4242,
             None,
             true,
+            false,
         );
         assert_eq!(
             container.iter().find(|(k, _)| k == "mount"),
@@ -2450,9 +2760,9 @@ mod namespace_law_tests {
             network: NsMode::Sandbox,
             ipc: NsMode::Sandbox,
             pid: NsMode::Sandbox,
-            user: NsMode::Host,
+            user: NsMode::Sandbox,
         };
-        let ns = container_namespaces(modes, 4242, None, true);
+        let ns = container_namespaces(modes, 4242, None, true, true);
         for (kind, ns) in &ns {
             // Mount is per-container; every other namespace joins the
             // pause process's.

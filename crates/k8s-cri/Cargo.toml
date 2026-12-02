@@ -1,0 +1,31 @@
+[package]
+edition = "2024"
+name = "k8s-cri"
+version = "0.11.0"
+build = "build.rs"
+autolib = false
+description = "Vendored Kubernetes CRI bindings, regenerated from the 1.37 cri-api proto"
+license = "Apache-2.0"
+
+[lib]
+name = "k8s_cri"
+path = "src/lib.rs"
+
+[dependencies.prost]
+version = "0.14"
+
+[dependencies.serde]
+version = "1.0"
+features = ["derive"]
+
+[dependencies.tonic]
+version = "0.14"
+
+[dependencies.tonic-prost]
+version = "0.14"
+
+[build-dependencies.tonic-prost-build]
+version = "0.14"
+
+[lints]
+workspace = true

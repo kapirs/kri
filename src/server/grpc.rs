@@ -184,17 +184,96 @@ impl<I: RuntimeIo> RuntimeService for GrpcService<I> {
         &self,
         _request: Request<cri::ListMetricDescriptorsRequest>,
     ) -> Result<Response<cri::ListMetricDescriptorsResponse>, Status> {
-        Err(Status::unimplemented(
-            "kri does not expose cAdvisor metric descriptors; use ContainerStats",
-        ))
+        Ok(Response::new(self.rt.list_metric_descriptors()))
     }
 
     async fn list_pod_sandbox_metrics(
         &self,
         _request: Request<cri::ListPodSandboxMetricsRequest>,
     ) -> Result<Response<cri::ListPodSandboxMetricsResponse>, Status> {
+        match self.rt.list_pod_sandbox_metrics().await {
+            Ok(metrics) => Ok(Response::new(metrics)),
+            Err(e) => Err(status(&e)),
+        }
+    }
+
+    type StreamPodSandboxesStream =
+        tokio_stream::wrappers::ReceiverStream<Result<cri::StreamPodSandboxesResponse, Status>>;
+    async fn stream_pod_sandboxes(
+        &self,
+        _request: Request<cri::StreamPodSandboxesRequest>,
+    ) -> Result<Response<Self::StreamPodSandboxesStream>, Status> {
         Err(Status::unimplemented(
-            "kri does not expose cAdvisor pod sandbox metrics; use PodSandboxStats",
+            "stream_pod_sandboxes is not supported",
+        ))
+    }
+
+    type StreamContainersStream =
+        tokio_stream::wrappers::ReceiverStream<Result<cri::StreamContainersResponse, Status>>;
+    async fn stream_containers(
+        &self,
+        _request: Request<cri::StreamContainersRequest>,
+    ) -> Result<Response<Self::StreamContainersStream>, Status> {
+        Err(Status::unimplemented("stream_containers is not supported"))
+    }
+
+    type StreamContainerStatsStream =
+        tokio_stream::wrappers::ReceiverStream<Result<cri::StreamContainerStatsResponse, Status>>;
+    async fn stream_container_stats(
+        &self,
+        _request: Request<cri::StreamContainerStatsRequest>,
+    ) -> Result<Response<Self::StreamContainerStatsStream>, Status> {
+        Err(Status::unimplemented(
+            "stream_container_stats is not supported",
+        ))
+    }
+
+    type StreamPodSandboxStatsStream =
+        tokio_stream::wrappers::ReceiverStream<Result<cri::StreamPodSandboxStatsResponse, Status>>;
+    async fn stream_pod_sandbox_stats(
+        &self,
+        _request: Request<cri::StreamPodSandboxStatsRequest>,
+    ) -> Result<Response<Self::StreamPodSandboxStatsStream>, Status> {
+        Err(Status::unimplemented(
+            "stream_pod_sandbox_stats is not supported",
+        ))
+    }
+
+    type StreamPodSandboxMetricsStream = tokio_stream::wrappers::ReceiverStream<
+        Result<cri::StreamPodSandboxMetricsResponse, Status>,
+    >;
+    async fn stream_pod_sandbox_metrics(
+        &self,
+        _request: Request<cri::StreamPodSandboxMetricsRequest>,
+    ) -> Result<Response<Self::StreamPodSandboxMetricsStream>, Status> {
+        Err(Status::unimplemented(
+            "stream_pod_sandbox_metrics is not supported",
+        ))
+    }
+
+    async fn checkpoint_pod(
+        &self,
+        request: Request<cri::CheckpointPodRequest>,
+    ) -> Result<Response<cri::CheckpointPodResponse>, Status> {
+        Err(status(&kri_core::error::CriError::unimplemented(format!(
+            "checkpoint_pod is not supported: pod {} cannot be checkpointed without CRIU",
+            request.into_inner().pod_sandbox_id
+        ))))
+    }
+
+    async fn restore_pod(
+        &self,
+        _request: Request<cri::RestorePodRequest>,
+    ) -> Result<Response<cri::RestorePodResponse>, Status> {
+        Err(Status::unimplemented("restore_pod is not supported"))
+    }
+
+    async fn update_pod_sandbox_resources(
+        &self,
+        _request: Request<cri::UpdatePodSandboxResourcesRequest>,
+    ) -> Result<Response<cri::UpdatePodSandboxResourcesResponse>, Status> {
+        Err(Status::unimplemented(
+            "update_pod_sandbox_resources is not supported",
         ))
     }
 }
@@ -207,6 +286,42 @@ impl<I: RuntimeIo> ImageService for GrpcService<I> {
         list_images => cri::ListImagesRequest => cri::ListImagesResponse;
         remove_image => cri::RemoveImageRequest => cri::RemoveImageResponse;
         image_fs_info => cri::ImageFsInfoRequest => cri::ImageFsInfoResponse;
+    }
+
+    type StreamImagesStream =
+        tokio_stream::wrappers::ReceiverStream<Result<cri::StreamImagesResponse, Status>>;
+    async fn stream_images(
+        &self,
+        _request: Request<cri::StreamImagesRequest>,
+    ) -> Result<Response<Self::StreamImagesStream>, Status> {
+        Err(Status::unimplemented("stream_images is not supported"))
+    }
+
+    async fn pull_security_profile(
+        &self,
+        _request: Request<cri::PullSecurityProfileRequest>,
+    ) -> Result<Response<cri::PullSecurityProfileResponse>, Status> {
+        Err(Status::unimplemented(
+            "pull_security_profile is not supported",
+        ))
+    }
+
+    async fn list_security_profiles(
+        &self,
+        _request: Request<cri::ListSecurityProfilesRequest>,
+    ) -> Result<Response<cri::ListSecurityProfilesResponse>, Status> {
+        Err(Status::unimplemented(
+            "list_security_profiles is not supported",
+        ))
+    }
+
+    async fn remove_security_profile(
+        &self,
+        _request: Request<cri::RemoveSecurityProfileRequest>,
+    ) -> Result<Response<cri::RemoveSecurityProfileResponse>, Status> {
+        Err(Status::unimplemented(
+            "remove_security_profile is not supported",
+        ))
     }
 }
 

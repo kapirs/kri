@@ -232,12 +232,32 @@ pub fn sandbox(
         modes.ipc = sandbox_mode(ns.ipc, "ipc")?;
         modes.pid = sandbox_mode(ns.pid, "pid")?;
         if let Some(userns) = &ns.userns_options {
-            modes.user = sandbox_mode(userns.mode, "userns")?;
+            // A pod user namespace is either a new one with the
+            // kubelet's single mapping or the host's own; CONTAINER and
+            // TARGET have no pod meaning.
+            modes.user = match cri::NamespaceMode::try_from(userns.mode) {
+                Ok(cri::NamespaceMode::Pod) => NsMode::New,
+                Ok(cri::NamespaceMode::Node) => NsMode::Host,
+                _ => {
+                    return Err(invalid(format!(
+                        "NamespaceOption.userns {:?} is not valid for a sandbox",
+                        userns.mode
+                    )));
+                }
+            };
             if modes.user == NsMode::New {
-                if userns.uids.is_empty() || userns.gids.is_empty() {
+                // The kubelet sends exactly one UID and one GID mapping
+                // and container id 0 must be inside it — a userns where
+                // root of the container is unmapped cannot run anything.
+                if userns.uids.len() != 1 || userns.gids.len() != 1 {
                     return Err(invalid(
-                        "a POD user namespace requires at least one UID and one GID mapping",
+                        "a POD user namespace requires exactly one UID and one GID mapping",
                     ));
+                }
+                for m in userns.uids.iter().chain(userns.gids.iter()) {
+                    if m.container_id != 0 {
+                        return Err(invalid("a POD user namespace must map container id 0"));
+                    }
                 }
                 uid_mappings = mappings(&userns.uids, "UID")?;
                 gid_mappings = mappings(&userns.gids, "GID")?;
@@ -326,6 +346,9 @@ fn seccomp(p: &cri::SecurityProfile) -> Result<SeccompPolicy, CriError> {
                 profile: p.localhost_ref.clone(),
             })
         }
+        cri::security_profile::ProfileType::Oci => {
+            Err(invalid("OCI-pulled seccomp profiles are not supported"))
+        }
     }
 }
 
@@ -337,6 +360,11 @@ fn apparmor(p: &cri::SecurityProfile) -> Result<ApparmorPolicy, CriError> {
         cri::security_profile::ProfileType::Localhost => Ok(ApparmorPolicy::Localhost {
             profile: p.localhost_ref.clone(),
         }),
+        // OCI-pulled profiles are seccomp-only (KEP-6061); AppArmor must
+        // reject them with InvalidArgument.
+        cri::security_profile::ProfileType::Oci => {
+            Err(invalid("OCI-pulled AppArmor profiles are not supported"))
+        }
     }
 }
 
@@ -512,7 +540,10 @@ pub fn container(
         }
     }
     for kv in &config.envs {
-        env.insert(kv.key.clone(), kv.value.clone());
+        env.insert(
+            kv.key.clone(),
+            String::from_utf8_lossy(&kv.value).into_owned(),
+        );
     }
     let stop_signal = env
         .get("STOP_SIGNAL")
@@ -530,12 +561,19 @@ pub fn container(
         modes.ipc = container_mode(ns.ipc, "ipc")?;
         modes.pid = container_mode(ns.pid, "pid")?;
         if let Some(userns) = &ns.userns_options {
-            modes.user = container_mode(userns.mode, "userns")?;
-            if modes.user == NsMode::New {
-                return Err(invalid(
-                    "a container cannot have a user namespace of its own; use NODE or POD",
-                ));
-            }
+            // A container joins the pod's user namespace (POD) or the
+            // host's (NODE); it never owns one, and TARGET has no
+            // container meaning.
+            modes.user = match cri::NamespaceMode::try_from(userns.mode) {
+                Ok(cri::NamespaceMode::Pod) => NsMode::Sandbox,
+                Ok(cri::NamespaceMode::Node) => NsMode::Host,
+                _ => {
+                    return Err(invalid(format!(
+                        "NamespaceOption.userns {:?} is not valid for a container; use NODE or POD",
+                        userns.mode
+                    )));
+                }
+            };
         }
     }
 
@@ -591,6 +629,7 @@ pub fn container(
                         i.user_specified_image.clone()
                     },
                     resolved_id: String::new(),
+                    sub_path: m.image_sub_path.clone(),
                 })
             });
         let image = match image {
@@ -598,6 +637,19 @@ pub fn container(
             Some(Ok(image)) => Some(image),
             None => None,
         };
+        // A recursive read-only bind is read-only over the whole
+        // subtree: requesting it writable, or over a mount tree that
+        // propagates, contradicts the feature.
+        if m.recursive_read_only && !m.readonly {
+            return Err(invalid("recursive_read_only mount must set readonly"));
+        }
+        if m.recursive_read_only
+            && m.propagation != i32::from(cri::MountPropagation::PropagationPrivate)
+        {
+            return Err(invalid(
+                "recursive_read_only mount must use PROPAGATION_PRIVATE",
+            ));
+        }
         mounts.push(Mount {
             host_path: m.host_path.clone(),
             container_path: m.container_path.clone(),

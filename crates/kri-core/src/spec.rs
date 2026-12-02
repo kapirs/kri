@@ -70,6 +70,10 @@ pub struct ImageVolume {
     /// creation; empty until then.
     #[serde(default)]
     pub resolved_id: String,
+    /// The subdirectory of the image rootfs that is mounted instead of
+    /// the rootfs itself; empty mounts the whole rootfs.
+    #[serde(default)]
+    pub sub_path: String,
 }
 
 /// The protobuf default of `readonly_rootfs`: false. The kubelet sets

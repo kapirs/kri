@@ -103,6 +103,20 @@ fn bind_mount(
     readonly: bool,
     propagation: Propagation,
 ) -> Result<Value, String> {
+    recursive_bind_mount(host, target, readonly, propagation, false)
+}
+
+/// A recursive read-only bind (`rro`) requires the kernel to apply the
+/// read-only attribute to the mounted subtree itself (5.12+); it is
+/// only ever valid combined with a plain read-only bind.
+#[allow(clippy::too_many_arguments)]
+fn recursive_bind_mount(
+    host: &str,
+    target: &str,
+    readonly: bool,
+    propagation: Propagation,
+    recursive_read_only: bool,
+) -> Result<Value, String> {
     let mut options = vec![
         "rbind".to_owned(),
         match propagation {
@@ -111,11 +125,17 @@ fn bind_mount(
             Propagation::Bidirectional => "rshared".to_owned(),
         },
     ];
-    options.push(if readonly {
-        "ro".to_owned()
+    if recursive_read_only {
+        // `rro` subsumes `ro` for the top directory and recurses into
+        // the mounts beneath it.
+        options.push("rro".to_owned());
     } else {
-        "rw".to_owned()
-    });
+        options.push(if readonly {
+            "ro".to_owned()
+        } else {
+            "rw".to_owned()
+        });
+    }
     Ok(json!({
         "destination": safe_absolute(target)?,
         "type": "bind",
@@ -328,7 +348,7 @@ fn selinux_label(container: &Container, sandbox: &Sandbox) -> Option<String> {
 fn id_mappings(mappings: &[IdMapping]) -> Vec<Value> {
     mappings
         .iter()
-        .map(|m| json!({"container_id": m.container_id, "host_id": m.host_id, "count": m.count}))
+        .map(|m| json!({"containerID": m.container_id, "hostID": m.host_id, "size": m.count}))
         .collect()
 }
 
@@ -500,11 +520,12 @@ pub fn render_container(
     let mut mounts = generated_mounts(bundle)?;
     mounts.extend(base_mounts(container.read_only_rootfs));
     for m in &container.mounts {
-        mounts.push(bind_mount(
+        mounts.push(recursive_bind_mount(
             &m.host_path,
             &m.container_path,
             m.readonly,
             m.propagation,
+            m.recursive_read_only,
         )?);
     }
     for m in &container.oci_mounts {
