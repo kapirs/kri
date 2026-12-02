@@ -733,10 +733,6 @@ mod tests {
     use kri_core::cri::v1;
     use tokio::io::AsyncReadExt as _;
 
-    fn image_record(tag: &str) -> ImageRecord {
-        image(tag)
-    }
-
     /// Requirement: RunPodSandbox starts the process that holds the pod
     /// namespaces, attaches the pod network to its netns, allocates the
     /// pod address from the configured subnet, and reports the pod Ready
