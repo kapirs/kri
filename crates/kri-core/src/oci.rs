@@ -633,8 +633,31 @@ pub fn render_container(
         json!({"path": "rootfs", "readonly": container.read_only_rootfs}),
     );
     spec.insert("hostname".to_owned(), json!(hostname(&sandbox.hostname)));
+    if !container.annotations.is_empty() {
+        spec.insert("annotations".to_owned(), json!(container.annotations));
+    }
     spec.insert("mounts".to_owned(), json!(mounts));
     spec.insert("linux".to_owned(), Value::Object(linux));
+    // Plugin-attached OCI hooks render under their stage names; the
+    // spec carries none unless a plugin added them.
+    if !container.hooks.is_empty() {
+        let mut hooks: Map<String, Value> = Map::new();
+        for (stage, hook) in &container.hooks {
+            let mut hook_json = json!({"path": hook.path, "args": hook.args, "env": hook.env});
+            if let Some(timeout) = hook.timeout
+                && let Value::Object(fields) = &mut hook_json
+            {
+                fields.insert("timeout".to_owned(), json!(timeout));
+            }
+            let entry = hooks
+                .entry(stage.clone())
+                .or_insert_with(|| Value::Array(Vec::new()));
+            if let Value::Array(list) = entry {
+                list.push(hook_json);
+            }
+        }
+        spec.insert("hooks".to_owned(), Value::Object(hooks));
+    }
     let config_json = serde_json::to_string_pretty(&Value::Object(spec))
         .map_err(|e| format!("cannot serialize OCI spec: {e}"))?;
     Ok(Bundle {

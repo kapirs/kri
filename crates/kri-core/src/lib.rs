@@ -33,6 +33,7 @@ pub mod identity;
 pub mod io;
 pub mod ipam;
 pub mod logs;
+pub mod nri;
 pub mod oci;
 pub mod runtime;
 pub mod spec;

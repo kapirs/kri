@@ -762,6 +762,7 @@ pub fn container(
         uid_mappings: sandbox.uid_mappings.clone(),
         gid_mappings: sandbox.gid_mappings.clone(),
         oci_mounts: Vec::new(),
+        hooks: Vec::new(),
         sysctls: sandbox
             .sysctls
             .iter()

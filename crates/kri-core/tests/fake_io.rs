@@ -2808,3 +2808,154 @@ mod userns_rootfs_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod nri_tests {
+    #![allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing
+    )]
+
+    use super::*;
+    use kri_core::cri::v1;
+    use kri_core::nri::{Adjustment, Hooks, Nri};
+
+    /// A plugin that adjusts every container it is asked about.
+    struct ScriptedPlugin;
+
+    #[async_trait::async_trait]
+    impl Nri for ScriptedPlugin {
+        fn subscribed(&self, event: i32) -> bool {
+            event == kri_core::nri::event::CREATE_CONTAINER
+        }
+        async fn adjust(
+            &self,
+            _pod: &kri_core::spec::Sandbox,
+            _container: &kri_core::spec::Container,
+        ) -> Option<Adjustment> {
+            let mut adj = Adjustment::default();
+            adj.annotations
+                .insert("nri.example/adjusted".to_owned(), "yes".to_owned());
+            adj.env.push(("PLUGIN_VAR".to_owned(), "1".to_owned()));
+            adj.mounts.push(kri_core::nri::Mount {
+                source: "/host/data".to_owned(),
+                destination: "/data".to_owned(),
+                options: vec!["ro".to_owned(), "rbind".to_owned()],
+            });
+            adj.resources = Some(kri_core::nri::Resources {
+                memory_limit_bytes: Some(4_194_304),
+                ..Default::default()
+            });
+            adj.oom_score_adj = Some(-500);
+            adj.hooks = Some(Hooks {
+                prestart: vec![kri_core::nri::Hook {
+                    path: "/usr/local/bin/plugin-hook".to_owned(),
+                    args: vec!["--stage".to_owned(), "prestart".to_owned()],
+                    env: vec!["HOOK_ENV=1".to_owned()],
+                    timeout: Some(5),
+                }],
+                ..Default::default()
+            });
+            Some(adj)
+        }
+        fn notify(
+            &self,
+            _event: i32,
+            _pod: &kri_core::spec::Sandbox,
+            _container: Option<&kri_core::spec::Container>,
+        ) {
+        }
+    }
+
+    fn nri_runtime(io: &FakeIo) -> CriRuntime<FakeIo> {
+        runtime(io).with_nri(Arc::new(ScriptedPlugin))
+    }
+
+    fn bundle_of(io: &FakeIo, cid: &str) -> serde_json::Value {
+        let files = io.inner.files.lock().unwrap();
+        let raw = files
+            .get(&PathBuf::from(format!(
+                "/state/containers/{cid}/bundle/config.json"
+            )))
+            .expect("bundle config written");
+        serde_json::from_slice(raw).unwrap()
+    }
+
+    /// Requirement: a subscribed plugin's CreateContainer adjustment is
+    /// merged onto the kubelet's configuration and lands in the OCI
+    /// bundle — annotations, env, mounts, resources, oom score and OCI
+    /// hooks under their stage names.
+    #[tokio::test]
+    async fn plugin_adjustment_reaches_the_bundle() {
+        let io = FakeIo::new();
+        io.add_image(image("registry.test/app:1"));
+        let rt = nri_runtime(&io);
+        let sid = start_pod(&rt, "nri-pod").await;
+        let cid = rt
+            .create_container(&v1::CreateContainerRequest {
+                pod_sandbox_id: sid,
+                config: Some(container_config("app", "registry.test/app:1")),
+                sandbox_config: None,
+            })
+            .await
+            .unwrap()
+            .container_id;
+        let spec = bundle_of(&io, &cid);
+        let env = spec["process"]["env"].as_array().unwrap();
+        assert!(
+            env.iter().any(|e| e == "PLUGIN_VAR=1"),
+            "plugin env appended: {env:?}"
+        );
+        let annotations = spec["annotations"].as_object().unwrap();
+        assert_eq!(annotations["nri.example/adjusted"], "yes");
+        let mounts = spec["mounts"].as_array().unwrap();
+        let data = mounts
+            .iter()
+            .find(|m| m["destination"] == "/data")
+            .expect("plugin mount rendered");
+        assert_eq!(data["source"], "/host/data");
+        assert!(
+            data["options"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|o| o == "ro")
+        );
+        let memory = &spec["linux"]["resources"]["memory"]["limit"];
+        assert_eq!(memory, &serde_json::json!(4_194_304));
+        assert_eq!(spec["process"]["oomScoreAdj"], serde_json::json!(-500));
+        let hooks = spec["hooks"].as_object().expect("hooks rendered");
+        let prestart = hooks["preStart"].as_array().unwrap();
+        assert_eq!(prestart.len(), 1);
+        assert_eq!(prestart[0]["path"], "/usr/local/bin/plugin-hook");
+        assert_eq!(prestart[0]["timeout"], serde_json::json!(5));
+    }
+
+    /// Requirement: without an NRI integration (or with an unsubscribed
+    /// plugin) containers are created exactly as the kubelet asked.
+    #[tokio::test]
+    async fn no_plugin_means_no_adjustment() {
+        let io = FakeIo::new();
+        io.add_image(image("registry.test/app:1"));
+        let rt = runtime(&io);
+        let sid = start_pod(&rt, "plain-pod").await;
+        let cid = rt
+            .create_container(&v1::CreateContainerRequest {
+                pod_sandbox_id: sid,
+                config: Some(container_config("app", "registry.test/app:1")),
+                sandbox_config: None,
+            })
+            .await
+            .unwrap()
+            .container_id;
+        let spec = bundle_of(&io, &cid);
+        assert!(spec.get("hooks").is_none(), "no plugin: no hooks");
+        assert!(
+            spec["annotations"]
+                .as_object()
+                .is_none_or(|a| a.get("nri.example/adjusted").is_none())
+        );
+    }
+}

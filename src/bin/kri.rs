@@ -6,7 +6,8 @@ use std::path::PathBuf;
 use kri::server::CriServer;
 use kri_core::{Config, NetworkSettings};
 
-const USAGE: &str = "usage: kri server [options]\n\nserver options:\n  --socket unix://PATH|http://HOST:PORT  (default unix:///run/kri/kri.sock)\n  --root DIR            state root (default /var/lib/kri)\n  --streaming ADDR      exec/attach/port-forward host:port (default 127.0.0.1:10100)\n  --bridge NAME         pod network bridge (default kapi0)\n  --subnet CIDR         pod subnet (default 10.88.0.0/24)\n  --cgroup-parent PATH  default cgroup parent (default /kri)";
+const USAGE: &str = "usage: kri server [options]\n\nserver options:\n  --socket unix://PATH|http://HOST:PORT  (default unix:///run/kri/kri.sock)\n  --root DIR            state root (default /var/lib/kri)\n  --streaming ADDR      exec/attach/port-forward host:port (default 127.0.0.1:10100)\n  --bridge NAME         pod network bridge (default kapi0)\n  --subnet CIDR         pod subnet (default 10.88.0.0/24)\n  --cgroup-parent PATH  default cgroup parent (default /kri)
+  --nri-socket PATH     serve the NRI plugin API on this unix socket (default: off)";
 
 struct Args {
     socket: String,
@@ -15,6 +16,7 @@ struct Args {
     bridge: Option<String>,
     subnet: Option<String>,
     cgroup_parent: Option<String>,
+    nri_socket: Option<PathBuf>,
 }
 
 fn parse_args(mut raw: impl Iterator<Item = String>) -> anyhow::Result<Args> {
@@ -24,6 +26,7 @@ fn parse_args(mut raw: impl Iterator<Item = String>) -> anyhow::Result<Args> {
     let mut bridge = None;
     let mut subnet = None;
     let mut cgroup_parent = None;
+    let mut nri_socket = None;
     while let Some(arg) = raw.next() {
         if arg == "--help" || arg == "-h" {
             println!("{USAGE}");
@@ -45,6 +48,7 @@ fn parse_args(mut raw: impl Iterator<Item = String>) -> anyhow::Result<Args> {
             "--bridge" => bridge = Some(value),
             "--subnet" => subnet = Some(value),
             "--cgroup-parent" => cgroup_parent = Some(value),
+            "--nri-socket" => nri_socket = Some(PathBuf::from(value)),
             other => anyhow::bail!("unknown option {other}"),
         }
     }
@@ -55,6 +59,7 @@ fn parse_args(mut raw: impl Iterator<Item = String>) -> anyhow::Result<Args> {
         bridge,
         subnet,
         cgroup_parent,
+        nri_socket,
     })
 }
 
@@ -97,7 +102,7 @@ async fn main() -> anyhow::Result<()> {
         streaming_addr: Some(parsed.streaming),
         ..Config::default()
     };
-    let server = CriServer::new(cfg).await?;
+    let server = CriServer::new(cfg, parsed.nri_socket).await?;
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     let shutdown = async move {

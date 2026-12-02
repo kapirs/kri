@@ -22,19 +22,45 @@ pub struct CriServer {
 }
 
 impl CriServer {
-    /// Build the runtime and recover persisted state.
+    /// Build the runtime and recover persisted state. When
+    /// `nri_socket` is set, NRI plugins can register against it; the
+    /// feature is off without it.
     ///
     /// # Errors
     ///
     /// A failed recovery or an unusable streaming address.
-    pub async fn new(cfg: Config) -> anyhow::Result<Self> {
+    pub async fn new(cfg: Config, nri_socket: Option<std::path::PathBuf>) -> anyhow::Result<Self> {
         let streaming_addr: SocketAddr = cfg
             .streaming_addr
             .as_deref()
             .unwrap_or("127.0.0.1:0")
             .parse()?;
         let io = Arc::new(LinuxIo::new(cfg.root.clone()));
+        let nri: Option<Arc<dyn kri_core::nri::Nri>> = match nri_socket {
+            None => None,
+            Some(socket) => {
+                let manager = Arc::new(kri_nri::Manager::new());
+                let listen_socket = socket.clone();
+                // Bind failures must fail startup; serving runs forever.
+                tokio::spawn({
+                    let manager = Arc::clone(&manager);
+                    async move {
+                        if let Err(e) = manager
+                            .serve(&listen_socket, std::future::pending::<()>())
+                            .await
+                        {
+                            tracing::error!(%e, "nri server failed");
+                        }
+                    }
+                });
+                Some(manager as Arc<dyn kri_core::nri::Nri>)
+            }
+        };
         let rt = CriRuntime::new(io as Arc<_>, cfg);
+        let rt = match nri {
+            Some(nri) => rt.with_nri(nri),
+            None => rt,
+        };
         rt.recover()
             .await
             .map_err(|e| anyhow::anyhow!("recovering runtime state: {e}"))?;

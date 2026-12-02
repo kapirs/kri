@@ -787,6 +787,7 @@ dependencies = [
  "k8s-cri",
  "kri-core",
  "kri-io",
+ "kri-nri",
  "serde_json",
  "sha1",
  "tempfile",
@@ -825,6 +826,21 @@ dependencies = [
  "libc",
  "serde_json",
  "tempfile",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "kri-nri"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "kri-core",
+ "prost",
+ "prost-build",
+ "tempfile",
+ "thiserror 2.0.21",
  "tokio",
  "tracing",
 ]

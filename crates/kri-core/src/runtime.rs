@@ -192,6 +192,9 @@ pub struct CriRuntime<I: RuntimeIo> {
     io: Arc<I>,
     cfg: Config,
     shared: Arc<Shared>,
+    /// The NRI integration, when the embedding host configured one.
+    /// Every hook is advisory: `None` means "no plugins".
+    nri: Option<Arc<dyn crate::nri::Nri>>,
 }
 
 /// Map an IO failure onto the CRI error class a caller expects.
@@ -255,6 +258,7 @@ impl<I: RuntimeIo> Clone for CriRuntime<I> {
             io: Arc::clone(&self.io),
             cfg: self.cfg.clone(),
             shared: Arc::clone(&self.shared),
+            nri: self.nri.clone(),
         }
     }
 }
@@ -270,12 +274,21 @@ impl<I: RuntimeIo> Debug for CriRuntime<I> {
 
 impl<I: RuntimeIo> CriRuntime<I> {
     #[must_use]
+    /// Attach an NRI integration. Plugin adjustments are advisory and
+    /// merged onto the kubelet's configuration; a failed plugin call
+    /// never fails the container operation.
+    pub fn with_nri(mut self, nri: Arc<dyn crate::nri::Nri>) -> Self {
+        self.nri = Some(nri);
+        self
+    }
+
     pub fn new(io: Arc<I>, cfg: Config) -> Self {
         let (events, _) = broadcast::channel(1024);
         let ipam = Ipam::new(&cfg.network).ok();
         Self {
             io,
             cfg,
+            nri: None,
             shared: Arc::new(Shared {
                 state: Mutex::new(State {
                     ipam,
@@ -427,6 +440,15 @@ impl<I: RuntimeIo> CriRuntime<I> {
             .get(id)
             .map(|c| (c.record.clone(), c.stdin.clone()))
             .ok_or_else(|| CriError::not_found(format!("container {id} not found")))
+    }
+
+    /// Relay a lifecycle event to the NRI integration. Notification is
+    /// fire-and-forget: a slow plugin never delays the runtime, and a
+    /// missing integration is a no-op.
+    fn nri_event(&self, event: i32, pod: &SandboxRecord, container: Option<&ContainerRecord>) {
+        if let Some(nri) = &self.nri {
+            nri.notify(event, &pod.spec, container.map(|c| &c.spec));
+        }
     }
 
     fn containers_of(&self, sandbox_id: &str) -> Vec<String> {
@@ -929,6 +951,8 @@ impl<I: RuntimeIo> CriRuntime<I> {
         lock(&self.shared.state)
             .sandboxes
             .insert(id.clone(), record);
+        let record2 = self.sandbox(&id)?;
+        self.nri_event(crate::nri::event::RUN_POD_SANDBOX, &record2, None);
         Ok(cri::RunPodSandboxResponse { pod_sandbox_id: id })
     }
 
@@ -986,6 +1010,7 @@ impl<I: RuntimeIo> CriRuntime<I> {
         record.phase = SandboxPhase::NotReady;
         record.pid = 0;
         self.persist_sandbox(&record).await?;
+        self.nri_event(crate::nri::event::STOP_POD_SANDBOX, &record, None);
         lock(&self.shared.state)
             .sandboxes
             .insert(id.to_owned(), record);
@@ -1025,6 +1050,9 @@ impl<I: RuntimeIo> CriRuntime<I> {
         }
         let _ = self.io.fs_remove(&self.pod_dir(id)).await;
         lock(&self.shared.state).sandboxes.remove(id);
+        if let Ok(record) = self.sandbox(id) {
+            self.nri_event(crate::nri::event::REMOVE_POD_SANDBOX, &record, None);
+        }
         Ok(cri::RemovePodSandboxResponse {})
     }
 
@@ -1344,6 +1372,13 @@ impl<I: RuntimeIo> CriRuntime<I> {
         groups.sort_unstable();
         groups.dedup();
         spec.supplemental_groups = groups;
+        // NRI plugins adjust the container before it is rendered; a
+        // plugin failure leaves the kubelet's configuration untouched.
+        if let Some(nri) = &self.nri
+            && let Some(adjustment) = nri.adjust(&sandbox.spec, &spec).await
+        {
+            crate::nri::apply(&mut spec, adjustment);
+        }
         // The container's own profile stands alone: a container that names
         // none runs unconfined even when the pod security context sets one —
         // the pod profile filters only the pause process (cri-tools expects
@@ -1529,6 +1564,12 @@ impl<I: RuntimeIo> CriRuntime<I> {
         self.spawn_watcher(id, &record.spec.cgroup_path);
         changed.notify_waiters();
         self.publish(id, cri::ContainerEventType::ContainerStartedEvent);
+        let pod = self.sandbox(&record.spec.sandbox_id)?;
+        self.nri_event(
+            crate::nri::event::START_CONTAINER,
+            &pod,
+            Some(&self.container(id)?.0),
+        );
         Ok(cri::StartContainerResponse {})
     }
 
@@ -1552,6 +1593,9 @@ impl<I: RuntimeIo> CriRuntime<I> {
         let _guard = self.object_lock(id).await;
         self.stop_container_inner(id, request.timeout.max(0))
             .await?;
+        let (record, _) = self.container(id)?;
+        let pod = self.sandbox(&record.spec.sandbox_id)?;
+        self.nri_event(crate::nri::event::STOP_CONTAINER, &pod, Some(&record));
         Ok(cri::StopContainerResponse {})
     }
 
@@ -1621,7 +1665,12 @@ impl<I: RuntimeIo> CriRuntime<I> {
             return Ok(cri::RemoveContainerResponse {});
         }
         let _guard = self.object_lock(id).await;
+        let (record, _) = self.container(id)?;
+        let pod = self.sandbox(&record.spec.sandbox_id);
         self.remove_container_inner(id).await?;
+        if let Ok(pod) = &pod {
+            self.nri_event(crate::nri::event::REMOVE_CONTAINER, pod, Some(&record));
+        }
         Ok(cri::RemoveContainerResponse {})
     }
 

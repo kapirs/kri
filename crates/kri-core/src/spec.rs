@@ -150,6 +150,17 @@ pub struct LinuxDevice {
     pub minor: i64,
 }
 
+/// One OCI hook: a host binary run by the OCI runtime at a lifecycle
+/// stage, receiving the container state on stdin.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Hook {
+    pub path: String,
+    pub args: Vec<String>,
+    pub env: Vec<String>,
+    /// Seconds; `None` is the runtime default.
+    pub timeout: Option<i64>,
+}
+
 /// A mount the runtime adds on the kubelet's behalf (hostname, hosts,
 /// resolv.conf), as host path and container path.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -283,6 +294,10 @@ pub struct Container {
     /// Mounts added by the runtime on the kubelet's behalf.
     #[serde(default)]
     pub oci_mounts: Vec<OciMount>,
+    /// OCI hooks attached by NRI plugins, in `(stage, hook)` pairs.
+    /// Stages are the OCI hook names (`preStart`, `createRuntime`, …).
+    #[serde(default)]
+    pub hooks: Vec<(String, Hook)>,
     /// Sandbox `sysctls` that are namespaced and so apply per container.
     #[serde(default)]
     pub sysctls: BTreeMap<String, String>,
@@ -345,6 +360,7 @@ impl Default for Container {
             uid_mappings: Vec::new(),
             gid_mappings: Vec::new(),
             oci_mounts: Vec::new(),
+            hooks: Vec::new(),
             sysctls: BTreeMap::new(),
             labels: BTreeMap::new(),
             annotations: BTreeMap::new(),

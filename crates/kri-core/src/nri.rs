@@ -147,7 +147,6 @@ pub fn apply(container: &mut Container, adj: Adjustment) {
             kind: device.kind,
             major: device.major,
             minor: device.minor,
-            permissions: device.permissions,
         });
     }
     if let Some(resources) = adj.resources {
@@ -156,7 +155,10 @@ pub fn apply(container: &mut Container, adj: Adjustment) {
                 *slot = value;
             }
         };
-        apply(&mut container.memory_limit_bytes, resources.memory_limit_bytes);
+        apply(
+            &mut container.memory_limit_bytes,
+            resources.memory_limit_bytes,
+        );
         apply(
             &mut container.memory_swap_limit_bytes,
             resources.memory_swap_limit_bytes,
@@ -179,12 +181,18 @@ pub fn apply(container: &mut Container, adj: Adjustment) {
         });
     }
     if let Some(value) = adj.oom_score_adj {
-        container.oom_score_adj = i32::try_from(value).unwrap_or(i32::MAX);
+        container.oom_score_adj = value;
     }
     if let Some(hooks) = adj.hooks {
+        let to_spec = |hook: Hook| crate::spec::Hook {
+            path: hook.path,
+            args: hook.args,
+            env: hook.env,
+            timeout: hook.timeout,
+        };
         let mut add = |stage: &str, list: Vec<Hook>| {
             for hook in list {
-                container.hooks.push((stage.to_owned(), hook));
+                container.hooks.push((stage.to_owned(), to_spec(hook)));
             }
         };
         add("preStart", hooks.prestart);
