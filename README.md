@@ -12,10 +12,10 @@ socket, or embedded in-process with no gRPC layer at all.
 | `crates/kri-core` | The CRI state machine: every v1 semantic as a pure decision over the [`RuntimeIo`] trait. OCI bundle rendering, the CRI log format, IPAM, persisted records. No I/O. |
 | `crates/kri-io` | The real `RuntimeIo` on Linux: crun processes, bridge/veth/NAT networking, overlayfs writable layers, cgroup v2 limits and stats. |
 | `crates/kri-store` | The OCI image store: registry client with auth + transient-failure retry, platform-aware manifests, content-addressed snapshots. |
-| `crates/kri-nri` | The NRI plugin support: the ttrpc wire, the plugin registry and the adjustment conversions. |
+| `crates/nri` | The NRI interface: the ttrpc wire, the plugin registry and the adjustment conversions. |
 | `src/` | The standalone server: a thin tonic gRPC adapter, the WebSocket streaming endpoints (exec/attach/port-forward), and the `kri` binary. |
 
-NRI plugin support lives in-tree, in the `crates/kri-nri` crate: the
+NRI plugin support lives in-tree, in the `crates/nri` crate: the
 ttrpc wire, the plugin registry and the adjustment conversions. Start
 the server with `--nri-socket PATH` to serve the plugin API on any unix
 socket (off by default); the failure policy is upstream's default — a

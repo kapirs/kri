@@ -787,7 +787,7 @@ dependencies = [
  "k8s-cri",
  "kri-core",
  "kri-io",
- "kri-nri",
+ "nri",
  "serde_json",
  "sha1",
  "tempfile",
@@ -826,21 +826,6 @@ dependencies = [
  "libc",
  "serde_json",
  "tempfile",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "kri-nri"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "kri-core",
- "prost",
- "prost-build",
- "tempfile",
- "thiserror 2.0.21",
  "tokio",
  "tracing",
 ]
@@ -949,6 +934,21 @@ name = "multimap"
 version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1d87ecb2933e8aeadb3e3a02b828fed80a7528047e68b4f424523a0981a3a084"
+
+[[package]]
+name = "nri"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "kri-core",
+ "prost",
+ "prost-build",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
 
 [[package]]
 name = "nu-ansi-term"

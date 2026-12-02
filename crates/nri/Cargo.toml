@@ -1,9 +1,9 @@
 [package]
-name = "kri-nri"
+name = "nri"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "NRI plugin support for kri: ttrpc transport, plugin registry and adjustment conversion"
+description = "The NRI interface for kri: ttrpc transport, plugin registry and adjustment conversion"
 
 [dependencies]
 kri-core = { path = "../kri-core" }

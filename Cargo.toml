@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/kri-core", "crates/kri-io", "crates/kri-nri", "crates/kri-store"]
+members = ["crates/kri-core", "crates/kri-io", "crates/nri", "crates/kri-store"]
 
 [workspace.package]
 version = "0.1.0"
@@ -9,6 +9,7 @@ license = "MIT"
 
 [workspace.dependencies]
 k8s-cri = { path = "crates/k8s-cri" }
+nri = { path = "crates/nri" }
 anyhow = "1"
 async-trait = "0.1"
 serde = { version = "1", features = ["derive"] }
@@ -71,7 +72,7 @@ server = [
     "dep:hyper-util",
     "dep:tokio-tungstenite",
     "dep:futures-util",
-    "dep:kri-nri",
+    "dep:nri",
     "dep:httparse",
     "dep:http",
     "dep:sha1",
@@ -80,7 +81,7 @@ server = [
 
 [dependencies]
 kri-core = { path = "crates/kri-core" }
-kri-nri = { path = "crates/kri-nri", optional = true }
+nri = { workspace = true, optional = true }
 kri-io = { path = "crates/kri-io", optional = true }
 jiff = { workspace = true }
 tokio.workspace = true
