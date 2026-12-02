@@ -356,7 +356,6 @@ impl<I: RuntimeIo> StreamServer<I> {
             return Ok(());
         };
         let framed = chosen.framed();
-        tracing::info!(token = %token, framed, "exec stream session taken");
         let ExecHandle {
             pid: _,
             stdin,
@@ -434,7 +433,6 @@ impl<I: RuntimeIo> StreamServer<I> {
                 _ => {}
             }
         }
-        tracing::info!(token = %token, "exec stream loop done");
         close_clean(&mut ws).await;
         // The exec process dies with its client: nothing can read its
         // streams once the WebSocket is gone.
@@ -466,7 +464,6 @@ impl<I: RuntimeIo> StreamServer<I> {
             return Ok(());
         };
         let framed = chosen.framed();
-        tracing::info!(token = %token, framed, "attach stream session taken");
         tracing::debug!(framed, "attach session streaming");
         let mut reader = log;
         let mut stdin = stdin;
@@ -539,7 +536,6 @@ impl<I: RuntimeIo> StreamServer<I> {
                 }
             }
         }
-        tracing::info!(token = %token, "attach stream loop done");
         close_clean(&mut ws).await;
         Ok(())
     }
