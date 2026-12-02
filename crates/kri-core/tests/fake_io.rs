@@ -2696,7 +2696,9 @@ mod supplemental_groups_tests {
     #[tokio::test]
     async fn merge_policy_adds_image_groups() {
         let (io, cid) = create_with_groups(false).await;
-        assert_eq!(rendered_gids(&io, &cid), vec![1234, 5000]);
+        // The primary group (1000, from the image's passwd) rides along
+        // with the explicit 1234 and the image group 5000.
+        assert_eq!(rendered_gids(&io, &cid), vec![1000, 1234, 5000]);
     }
 
     /// Requirement: Strict policy renders exactly the explicit
@@ -2704,6 +2706,7 @@ mod supplemental_groups_tests {
     #[tokio::test]
     async fn strict_policy_drops_image_groups() {
         let (io, cid) = create_with_groups(true).await;
-        assert_eq!(rendered_gids(&io, &cid), vec![1234]);
+        // Only the explicit 1234 plus the primary group 1000.
+        assert_eq!(rendered_gids(&io, &cid), vec![1000, 1234]);
     }
 }

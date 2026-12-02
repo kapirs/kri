@@ -1124,6 +1124,28 @@ async fn resolve_user(
     let user = convert::resolve_user(run_as_user, run_as_group, run_as_username, image_user)?;
     let mut uid = user.uid.unwrap_or(0);
     let mut gid = user.gid.unwrap_or(0);
+    // A numeric uid with no explicit group runs under the image
+    // account's primary group, exactly as the image's own runtime
+    // would have picked it.
+    if user.gid.is_none() && run_as_group.is_none() {
+        let passwd = io
+            .fs_read(&rootfs.join("etc/passwd"))
+            .await
+            .ok()
+            .and_then(|b| String::from_utf8(b).ok())
+            .unwrap_or_default();
+        for line in passwd.lines() {
+            let fields: Vec<&str> = line.split(':').collect();
+            if let (Some(entry_uid), Some(entry_gid)) = (fields.first(), fields.get(3))
+                && fields.len() == 7
+                && entry_uid.parse::<i64>().ok() == Some(uid)
+                && let Ok(g) = entry_gid.parse::<i64>()
+            {
+                gid = g;
+                break;
+            }
+        }
+    }
     if let Some((name, group)) = user.names {
         let passwd = io
             .fs_read(&rootfs.join("etc/passwd"))
@@ -1285,13 +1307,17 @@ impl<I: RuntimeIo> CriRuntime<I> {
         // memberships of the primary user to the explicit
         // supplemental groups; Strict keeps exactly what the request
         // named.
+        // The primary group is part of the process identity, so the
+        // status reports it alongside the supplemental groups under
+        // either policy.
+        let mut groups = spec.supplemental_groups.clone();
+        groups.push(i64::from(gid));
         if !spec.supplemental_groups_policy_strict {
-            let mut groups = spec.supplemental_groups.clone();
             groups.extend(image_groups_of_user(self.io.as_ref(), &image.rootfs, uid).await);
-            groups.sort_unstable();
-            groups.dedup();
-            spec.supplemental_groups = groups;
         }
+        groups.sort_unstable();
+        groups.dedup();
+        spec.supplemental_groups = groups;
         // The container's own profile stands alone: a container that names
         // none runs unconfined even when the pod security context sets one —
         // the pod profile filters only the pause process (cri-tools expects
